@@ -1,15 +1,11 @@
 use std::sync::{
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
 
-const EVENT: u8 = 1;
-#[cfg(feature = "native-vsync")]
-const FRAME: u8 = 2;
-
 #[derive(Default)]
 pub(crate) struct MainWake {
-    requested: AtomicU8,
+    requested: AtomicBool,
     waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -25,36 +21,18 @@ impl MainWake {
     }
 
     pub(crate) fn notify(&self) {
-        self.notify_for(EVENT);
-    }
-
-    #[cfg(feature = "native-vsync")]
-    pub(crate) fn notify_frame(&self) {
-        self.notify_for(FRAME);
-    }
-
-    fn notify_for(&self, reason: u8) {
-        if self.requested.fetch_or(reason, Ordering::AcqRel) != 0 {
+        if self.requested.swap(true, Ordering::AcqRel) {
             return;
         }
         let waker = self.waker.lock().unwrap().clone();
         if let Some(waker) = waker {
             waker();
         } else {
-            self.requested.store(0, Ordering::Release);
+            self.requested.store(false, Ordering::Release);
         }
     }
 
-    /// Whether only native frames caused this wake. Event work coalesced with a
-    /// frame must still run even when that frame has no redraw demand.
-    pub(crate) fn begin_turn(&self) -> bool {
-        let requested = self.requested.swap(0, Ordering::AcqRel);
-        #[cfg(feature = "native-vsync")]
-        return requested == FRAME;
-        #[cfg(not(feature = "native-vsync"))]
-        {
-            let _ = requested;
-            false
-        }
+    pub(crate) fn begin_turn(&self) {
+        self.requested.store(false, Ordering::Release);
     }
 }

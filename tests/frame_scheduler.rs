@@ -1,7 +1,9 @@
 //! Host tests of the production scheduler with controllable Ability/NDK boundaries.
 //! See README.md for the standalone rustc command; no OHOS libraries are linked.
-#![cfg(all(feature = "native-vsync", not(target_env = "ohos")))]
+#![cfg(not(target_env = "ohos"))]
 
+extern crate self as ohos_native_window_binding;
+extern crate self as ohos_qos_binding;
 extern crate self as ohos_vsync_binding;
 extern crate self as openharmony_ability;
 extern crate self as tracing;
@@ -9,6 +11,8 @@ extern crate self as tracing;
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
+    ffi::c_void,
+    ptr::NonNull,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -18,18 +22,18 @@ use std::{
 
 #[macro_export]
 macro_rules! warn {
-    ($($arg:tt)*) => { let _ = format_args!($($arg)*); };
+    ($($arg:tt)*) => {{
+        let _ = format_args!($($arg)*);
+    }};
 }
 
 #[allow(dead_code)]
 #[path = "../src/frame.rs"]
 mod frame;
-#[path = "../src/frame_demand.rs"]
-mod frame_demand;
+#[path = "../src/frame_request.rs"]
+mod frame_request;
 #[path = "../src/main_wake.rs"]
 mod main_wake;
-#[path = "../src/native_frames.rs"]
-mod native_frames;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FrameInputDelivery {
@@ -41,6 +45,7 @@ pub enum FrameInputDelivery {
 #[derive(Default)]
 struct AppState {
     deliveries: HashMap<i64, FrameInputDelivery>,
+    delivery_calls: usize,
     fail: Option<FrameInputDelivery>,
 }
 
@@ -54,6 +59,7 @@ impl OpenHarmonyApp {
         delivery: FrameInputDelivery,
     ) -> Result<(), &'static str> {
         let mut state = self.0.lock().unwrap();
+        state.delivery_calls += 1;
         if state.fail == Some(delivery) {
             return Err("delivery failed");
         }
@@ -61,16 +67,16 @@ impl OpenHarmonyApp {
         Ok(())
     }
 
-    pub fn refresh_rate(&self) -> u32 {
-        120
-    }
-
     pub fn create_waker(&self) -> Waker {
         Waker
     }
 
-    fn delivery(&self, id: i64) -> FrameInputDelivery {
-        self.0.lock().unwrap().deliveries[&id]
+    fn delivery(&self, id: i64) -> Option<FrameInputDelivery> {
+        self.0.lock().unwrap().deliveries.get(&id).copied()
+    }
+
+    fn delivery_calls(&self) -> usize {
+        self.0.lock().unwrap().delivery_calls
     }
 }
 
@@ -78,6 +84,73 @@ pub struct Waker;
 
 impl Waker {
     pub fn wake(&self) {}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QosLevel {
+    UserInteractive,
+}
+
+struct NativeWindowState {
+    surface_id: Result<u64, ()>,
+    buffer_queue_size: Result<i32, ()>,
+    timestamps: Vec<i64>,
+    released: bool,
+}
+
+pub struct NativeWindow(Arc<Mutex<NativeWindowState>>);
+
+impl NativeWindow {
+    /// # Safety
+    /// Test stub interprets `ptr` as an index (`1..=N`) into `NATIVE.windows`.
+    pub unsafe fn retain_from_ptr(ptr: NonNull<c_void>) -> Result<Self, ()> {
+        let index = ptr.as_ptr() as usize;
+        NATIVE.with_borrow(|runtime| {
+            runtime
+                .windows
+                .get(index.checked_sub(1).ok_or(())?)
+                .cloned()
+                .map(NativeWindow)
+                .ok_or(())
+        })
+    }
+
+    pub fn surface_id(&self) -> Result<u64, ()> {
+        self.0.lock().unwrap().surface_id
+    }
+
+    pub fn buffer_queue_size(&self) -> Result<i32, ()> {
+        self.0.lock().unwrap().buffer_queue_size
+    }
+
+    pub fn set_desired_present_timestamp(&self, ts: i64) -> Result<(), ()> {
+        let fail = NATIVE.with_borrow(|runtime| runtime.fail_present_timestamp);
+        if fail {
+            return Err(());
+        }
+        self.0.lock().unwrap().timestamps.push(ts);
+        Ok(())
+    }
+}
+
+impl Drop for NativeWindow {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().released = true;
+    }
+}
+
+pub fn set_thread_qos(level: QosLevel) -> Result<(), ()> {
+    NATIVE.with_borrow_mut(|runtime| {
+        runtime.qos_events.push(Some(level));
+        Ok(())
+    })
+}
+
+pub fn reset_thread_qos() -> Result<(), ()> {
+    NATIVE.with_borrow_mut(|runtime| {
+        runtime.qos_events.push(None);
+        Ok(())
+    })
 }
 
 #[allow(non_camel_case_types)]
@@ -92,18 +165,24 @@ type Callback = Box<dyn FnMut(i64) + Send>;
 
 #[derive(Default)]
 struct Receiver {
+    name: String,
+    associated_surface_id: Option<u64>,
+    period_ns: i64,
     callbacks: VecDeque<Callback>,
     rates: Vec<OH_NativeVSync_ExpectedRateRange>,
     request_result: i32,
-    destroyed: bool,
 }
 
 #[derive(Default)]
 struct NativeRuntime {
     fail_create: bool,
-    rate_result: i32,
+    fail_associated_create: bool,
+    fail_present_timestamp: bool,
     request_result: i32,
+    period_ns: i64,
     receivers: Vec<Arc<Mutex<Receiver>>>,
+    windows: Vec<Arc<Mutex<NativeWindowState>>>,
+    qos_events: Vec<Option<QosLevel>>,
 }
 
 thread_local! {
@@ -113,18 +192,42 @@ thread_local! {
 pub struct Vsync(Arc<Mutex<Receiver>>);
 
 impl Vsync {
-    pub fn try_new(_name: &str) -> Option<Self> {
+    pub fn try_new(name: String) -> Option<Self> {
         NATIVE.with_borrow_mut(|runtime| {
             if runtime.fail_create {
                 return None;
             }
             let receiver = Arc::new(Mutex::new(Receiver {
+                name,
+                associated_surface_id: None,
+                period_ns: runtime.period_ns,
                 request_result: runtime.request_result,
                 ..Default::default()
             }));
             runtime.receivers.push(receiver.clone());
             Some(Self(receiver))
         })
+    }
+
+    pub fn try_new_for_associated_window(surface_id: u64, name: &str) -> Option<Self> {
+        NATIVE.with_borrow_mut(|runtime| {
+            if runtime.fail_associated_create {
+                return None;
+            }
+            let receiver = Arc::new(Mutex::new(Receiver {
+                name: name.to_owned(),
+                associated_surface_id: Some(surface_id),
+                period_ns: runtime.period_ns,
+                request_result: runtime.request_result,
+                ..Default::default()
+            }));
+            runtime.receivers.push(receiver.clone());
+            Some(Self(receiver))
+        })
+    }
+
+    pub fn period(&self) -> i64 {
+        self.0.lock().unwrap().period_ns
     }
 
     pub fn request_frame_once(&self, callback: impl FnMut(i64) + Send + 'static) -> i32 {
@@ -138,22 +241,35 @@ impl Vsync {
 
     pub fn set_expected_frame_rate_range(&self, range: OH_NativeVSync_ExpectedRateRange) -> i32 {
         self.0.lock().unwrap().rates.push(range);
-        NATIVE.with_borrow(|runtime| runtime.rate_result)
+        0
     }
 }
 
-impl Drop for Vsync {
-    fn drop(&mut self) {
-        // Retain callbacks so tests can simulate one racing with receiver teardown.
-        self.0.lock().unwrap().destroyed = true;
-    }
+fn reset_runtime() {
+    NATIVE.with_borrow_mut(|runtime| *runtime = NativeRuntime::default());
+}
+
+fn add_mock_window(surface_id: Result<u64, ()>, buffer_queue_size: Result<i32, ()>) -> *mut c_void {
+    NATIVE.with_borrow_mut(|runtime| {
+        runtime.windows.push(Arc::new(Mutex::new(NativeWindowState {
+            surface_id,
+            buffer_queue_size,
+            timestamps: Vec::new(),
+            released: false,
+        })));
+        runtime.windows.len() as *mut c_void
+    })
+}
+
+fn mock_window(index: usize) -> Arc<Mutex<NativeWindowState>> {
+    NATIVE.with_borrow(|runtime| runtime.windows[index].clone())
 }
 
 fn receiver(index: usize) -> Arc<Mutex<Receiver>> {
     NATIVE.with_borrow(|runtime| runtime.receivers[index].clone())
 }
 
-fn callback(index: usize) -> Callback {
+fn pop_callback(index: usize) -> Callback {
     receiver(index)
         .lock()
         .unwrap()
@@ -162,227 +278,177 @@ fn callback(index: usize) -> Callback {
         .unwrap()
 }
 
-fn flush(frames: &frame::FrameScheduler, app: &OpenHarmonyApp) {
-    let _turn = frame::enter_turn(frame::Turn::Event);
-    frames.flush(app, Instant::now());
+fn qos_events() -> Vec<Option<QosLevel>> {
+    NATIVE.with_borrow(|runtime| runtime.qos_events.clone())
 }
 
-fn tick(frames: &frame::FrameScheduler, index: usize) {
-    callback(index)(0);
-    let _turn = frame::enter_turn(frame::Turn::Frame);
-    assert!(frames.take_native_callback());
+#[test]
+fn attach_surface_binds_associated_vsync_and_gates_pacing_by_queue_size() {
+    reset_runtime();
+    let wake = Arc::new(main_wake::MainWake::default());
+    let scheduler = frame::FrameScheduler::new(0, wake);
+    let ptr_small = add_mock_window(Ok(42), Ok(2));
+    scheduler.attach_surface(Some(ptr_small));
+    assert!(scheduler.healthy());
+    assert_eq!(receiver(1).lock().unwrap().associated_surface_id, Some(42));
+    assert_eq!(receiver(1).lock().unwrap().name, "winit-ohos-0");
+
+    // Queue size < 3 disables desired present timestamp pacing.
+    scheduler.set_active(true);
+    scheduler.request_frame();
+    pop_callback(1)(1_000_000_000);
+    let pending = scheduler.take_pending_for_redraw(Instant::now()).unwrap();
+    scheduler.begin_redraw(pending.vsync_timestamp_ns, || 120);
+    assert!(mock_window(0).lock().unwrap().timestamps.is_empty());
+
+    // Queue size >= 3 enables 1.5-period present timestamp pacing.
+    let ptr_large = add_mock_window(Ok(99), Ok(4));
+    scheduler.attach_surface(Some(ptr_large));
+    assert!(mock_window(0).lock().unwrap().released);
+    assert_eq!(receiver(2).lock().unwrap().associated_surface_id, Some(99));
+    scheduler.request_frame();
+    pop_callback(2)(2_000_000_000);
+    let pending = scheduler.take_pending_for_redraw(Instant::now()).unwrap();
+    scheduler.begin_redraw(pending.vsync_timestamp_ns, || 120);
+    // 120 Hz -> period_ns = 8_333_333 ns -> +1.5*P = 12_499_999 ns.
+    let ts = *mock_window(1).lock().unwrap().timestamps.last().unwrap();
+    assert_eq!(ts, 2_000_000_000 + 8_333_333 + 8_333_333 / 2);
 }
 
-fn active() -> (
-    frame::FrameScheduler,
-    OpenHarmonyApp,
-    Arc<main_wake::MainWake>,
-) {
+#[test]
+fn begin_redraw_boosts_qos_and_ltpo_rate_then_cooldown_resets_them() {
+    reset_runtime();
+    NATIVE.with_borrow_mut(|rt| rt.period_ns = 8_333_333);
+    let wake = Arc::new(main_wake::MainWake::default());
+    let scheduler = frame::FrameScheduler::new(1, wake);
+    let ptr = add_mock_window(Ok(7), Ok(4));
+    scheduler.attach_surface(Some(ptr));
+    scheduler.set_active(true);
+
+    scheduler.request_frame();
+    pop_callback(1)(10_000_000_000);
+    let pending = scheduler.take_pending_for_redraw(Instant::now()).unwrap();
+    // Simulate LTPO reporting 60 Hz while idle: begin_redraw ramps to at least 120 Hz.
+    scheduler.begin_redraw(pending.vsync_timestamp_ns, || 60);
+
+    assert_eq!(qos_events(), vec![Some(QosLevel::UserInteractive)]);
+    let rates = receiver(1).lock().unwrap().rates.clone();
+    assert_eq!(
+        rates,
+        vec![OH_NativeVSync_ExpectedRateRange {
+            min: 60,
+            max: 120,
+            expected: 120,
+        }]
+    );
+    // Pre-arms next VSync tick during begin_redraw.
+    assert_eq!(receiver(1).lock().unwrap().callbacks.len(), 1);
+    assert_eq!(
+        mock_window(0).lock().unwrap().timestamps,
+        vec![10_000_000_000 + 8_333_333 + 8_333_333 / 2]
+    );
+
+    // Within 150ms cooldown: stays boosted and returns deadline.
+    let soon = Instant::now() + Duration::from_millis(20);
+    assert!(scheduler.refresh_boost_cooldown(soon, || 120).is_some());
+    assert_eq!(qos_events(), vec![Some(QosLevel::UserInteractive)]);
+
+    // After 150ms cooldown: clears desired present timestamp (0), rate hint (0), and QoS.
+    let expired = Instant::now() + Duration::from_millis(200);
+    assert!(scheduler.refresh_boost_cooldown(expired, || 120).is_none());
+    assert_eq!(qos_events(), vec![Some(QosLevel::UserInteractive), None]);
+    assert_eq!(
+        receiver(1).lock().unwrap().rates.last().copied(),
+        Some(OH_NativeVSync_ExpectedRateRange {
+            min: 0,
+            max: 120,
+            expected: 0,
+        })
+    );
+    assert_eq!(
+        mock_window(0).lock().unwrap().timestamps.last().copied(),
+        Some(0)
+    );
+}
+
+#[test]
+fn unspent_tick_stays_usable_briefly_and_expires_after_idle_pause() {
+    reset_runtime();
+    let wake = Arc::new(main_wake::MainWake::default());
+    let scheduler = frame::FrameScheduler::new(0, wake);
+    scheduler.set_active(true);
+    scheduler.request_frame();
+    pop_callback(0)(500_000);
+
+    let now = Instant::now();
+    scheduler.defer_pending(now);
+    let hit = scheduler.take_pending_for_redraw(now + Duration::from_millis(2));
+    assert!(hit.is_some());
+    assert_eq!(hit.unwrap().vsync_timestamp_ns, 500_000);
+
+    // Once deferred and older than UNSPENT_TICK_MAX_AGE (4ms), it is discarded.
+    scheduler.request_frame();
+    pop_callback(0)(900_000);
+    scheduler.defer_pending(now);
+    std::thread::sleep(Duration::from_millis(6));
+    assert!(scheduler.take_pending_for_redraw(Instant::now()).is_none());
+}
+
+#[test]
+fn sync_delivery_deduplicates_until_invalidated_and_falls_back_on_vsync_failure() {
+    reset_runtime();
     let app = OpenHarmonyApp::default();
     let wake = Arc::new(main_wake::MainWake::default());
-    wake.set_waker(|| {});
-    let frames = frame::FrameScheduler::new(0, wake.clone());
-    frames.sync(true, true);
-    flush(&frames, &app);
-    wake.begin_turn();
-    (frames, app, wake)
-}
+    let scheduler = frame::FrameScheduler::new(0, wake);
+    scheduler.sync_delivery(&app, 0);
+    scheduler.sync_delivery(&app, 0);
+    assert_eq!(app.delivery(0), Some(FrameInputDelivery::OnDemand));
+    assert_eq!(app.delivery_calls(), 1);
 
-#[test]
-fn native_callback_wakes_ui_and_rearms_once() {
-    let (frames, app, wake) = active();
-    assert_eq!(app.delivery(0), FrameInputDelivery::OnDemand);
-    assert!(
-        !frames.on_callback(),
-        "late XComponent ticks must be ignored"
-    );
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let count = wakes.clone();
-    wake.set_waker(move || {
-        count.fetch_add(1, Ordering::Relaxed);
-    });
-    // Move the native callback itself to a worker, as the real binding can do.
-    let mut native = callback(0);
-    std::thread::spawn(move || native(0)).join().unwrap();
-    assert_eq!(wakes.load(Ordering::Relaxed), 1);
-    assert!(wake.begin_turn());
-    assert!(frames.native_callback_pending());
-    assert!(frames.take_native_callback());
-    assert!(!frames.take_native_callback());
-    assert_eq!(receiver(0).lock().unwrap().callbacks.len(), 1);
-    assert_eq!(receiver(0).lock().unwrap().rates[0].expected, 120);
-}
+    scheduler.invalidate_delivery();
+    scheduler.sync_delivery(&app, 0);
+    assert_eq!(app.delivery_calls(), 2);
 
-#[test]
-fn idle_receiver_stops_and_new_demand_restarts_it() {
-    let (frames, app, _) = active();
-    for _ in 0..=frame_demand::IDLE_CALLBACK_THRESHOLD {
-        tick(&frames, 0);
-        flush(&frames, &app);
-    }
-    let native = receiver(0);
-    let native = native.lock().unwrap();
-    assert!(native.destroyed);
-    assert_eq!(native.rates.last().unwrap().expected, 0);
-    drop(native);
-    frames.request();
-    flush(&frames, &app);
-    assert!(!receiver(1).lock().unwrap().destroyed);
-    assert!(!frames.native_callback_pending());
-    callback(0)(0);
-    assert!(
-        !frames.native_callback_pending(),
-        "old receiver must stay isolated"
-    );
-    tick(&frames, 1);
-}
-
-#[test]
-fn demand_during_threshold_draw_keeps_receiver_alive() {
-    let (frames, app, _) = active();
-    for _ in 0..=frame_demand::IDLE_CALLBACK_THRESHOLD {
-        tick(&frames, 0);
-    }
-    frames.request();
-    flush(&frames, &app);
-    assert!(!receiver(0).lock().unwrap().destroyed);
-    tick(&frames, 0);
-}
-
-#[test]
-fn hidden_window_discards_pending_frame_and_restores_delivery() {
-    let (frames, app, _) = active();
-    callback(0)(0);
-    frames.sync(false, true);
-    assert!(!frames.take_native_callback());
-    flush(&frames, &app);
-    assert!(receiver(0).lock().unwrap().destroyed);
-    frames.sync(true, true);
-    flush(&frames, &app);
-    assert!(!frames.native_callback_pending());
-    tick(&frames, 1);
-}
-
-#[test]
-fn surface_recreation_rejects_in_flight_callback() {
-    let (frames, app, wake) = active();
-    let mut old_callback = callback(0);
-    frames.sync(false, false);
-    frames.sync(true, true);
-    flush(&frames, &app);
-    wake.begin_turn();
-    old_callback(0);
-    assert!(!wake.begin_turn());
-    assert!(!frames.native_callback_pending());
-    tick(&frames, 1);
-}
-
-#[test]
-fn creation_failure_uses_xcomponent_until_surface_recreation() {
-    NATIVE.with_borrow_mut(|runtime| runtime.fail_create = true);
-    let (frames, app, _) = active();
-    assert_eq!(app.delivery(0), FrameInputDelivery::Continuous);
-    assert!(frames.on_callback());
-    NATIVE.with_borrow_mut(|runtime| runtime.fail_create = false);
-    frames.sync(false, false);
-    frames.sync(true, true);
-    flush(&frames, &app);
-    assert_eq!(app.delivery(0), FrameInputDelivery::OnDemand);
-    assert!(!frames.on_callback());
-    tick(&frames, 0);
-}
-
-#[test]
-fn frame_rate_failure_releases_receiver_and_vote() {
-    NATIVE.with_borrow_mut(|runtime| runtime.rate_result = -1);
-    let (_, app, _) = active();
-    assert_eq!(app.delivery(0), FrameInputDelivery::Continuous);
-    let native = receiver(0);
-    let native = native.lock().unwrap();
-    assert!(native.destroyed);
-    assert_eq!(native.rates.last().unwrap().expected, 0);
-}
-
-#[test]
-fn initial_request_failure_uses_xcomponent() {
-    NATIVE.with_borrow_mut(|runtime| runtime.request_result = -1);
-    let (frames, app, _) = active();
-    assert_eq!(app.delivery(0), FrameInputDelivery::Continuous);
-    assert!(receiver(0).lock().unwrap().destroyed);
-    assert!(frames.on_callback());
-}
-
-#[test]
-fn request_chain_failure_keeps_current_tick_and_switches_source() {
-    let (frames, app, _) = active();
+    // Request failure marks scheduler unhealthy and falls back to Continuous delivery.
     receiver(0).lock().unwrap().request_result = -1;
-    tick(&frames, 0);
-    assert!(receiver(0).lock().unwrap().destroyed);
-    flush(&frames, &app);
-    assert_eq!(app.delivery(0), FrameInputDelivery::Continuous);
-    assert!(frames.on_callback());
+    scheduler.set_active(true);
+    scheduler.request_frame();
+    assert!(!scheduler.healthy());
+    scheduler.sync_delivery(&app, 0);
+    assert_eq!(app.delivery(0), Some(FrameInputDelivery::Continuous));
+    assert_eq!(app.delivery_calls(), 3);
 }
 
 #[test]
-fn failure_to_disable_xcomponent_never_starts_native_receiver() {
-    let app = OpenHarmonyApp::default();
-    app.0.lock().unwrap().fail = Some(FrameInputDelivery::OnDemand);
-    let frames = frame::FrameScheduler::new(0, Arc::default());
-    frames.sync(true, true);
-    flush(&frames, &app);
-    assert_eq!(app.delivery(0), FrameInputDelivery::Continuous);
-    NATIVE.with_borrow(|runtime| assert!(runtime.receivers.is_empty()));
-    assert!(frames.on_callback());
+fn detach_and_deactivate_release_window_and_clear_boost() {
+    reset_runtime();
+    let wake = Arc::new(main_wake::MainWake::default());
+    let scheduler = frame::FrameScheduler::new(0, wake);
+    let ptr = add_mock_window(Ok(11), Ok(3));
+    scheduler.attach_surface(Some(ptr));
+    scheduler.set_active(true);
+    scheduler.request_frame();
+    pop_callback(1)(1_000_000);
+    let pending = scheduler.take_pending_for_redraw(Instant::now()).unwrap();
+    scheduler.begin_redraw(pending.vsync_timestamp_ns, || 120);
+
+    scheduler.detach_surface();
+    assert!(mock_window(0).lock().unwrap().released);
+    assert_eq!(qos_events(), vec![Some(QosLevel::UserInteractive), None]);
 }
 
 #[test]
-fn both_sources_failing_schedule_one_timer_draw() {
-    NATIVE.with_borrow_mut(|runtime| runtime.fail_create = true);
-    let app = OpenHarmonyApp::default();
-    app.0.lock().unwrap().fail = Some(FrameInputDelivery::Continuous);
-    let frames = frame::FrameScheduler::new(0, Arc::default());
-    frames.sync(true, true);
-    flush(&frames, &app);
-    let deadline = frames.fallback_deadline().unwrap();
-    assert!(!frames.begin_fallback(deadline - Duration::from_millis(1)));
-    assert!(frames.begin_fallback(deadline));
-    assert!(!frames.begin_fallback(deadline));
-    assert_eq!(frames.fallback_deadline(), None);
-}
-
-#[test]
-fn windows_have_independent_receivers() {
-    let (main, app, wake) = active();
-    let child = frame::FrameScheduler::new(1, wake);
-    child.sync(true, true);
-    flush(&child, &app);
-    main.sync(false, true);
-    flush(&main, &app);
-    assert!(receiver(0).lock().unwrap().destroyed);
-    assert!(!receiver(1).lock().unwrap().destroyed);
-    tick(&child, 1);
-}
-
-#[test]
-fn event_work_coalesced_with_native_wake_is_preserved() {
+fn main_wake_coalesces_notifications_until_begin_turn() {
     let wake = main_wake::MainWake::default();
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let count = wakes.clone();
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
     wake.set_waker(move || {
-        count.fetch_add(1, Ordering::Relaxed);
+        counter.fetch_add(1, Ordering::Relaxed);
     });
-    wake.notify_frame();
     wake.notify();
-    assert_eq!(wakes.load(Ordering::Relaxed), 1);
-    assert!(
-        !wake.begin_turn(),
-        "event work must bypass the idle frame fast path"
-    );
     wake.notify();
-    wake.notify_frame();
-    assert_eq!(wakes.load(Ordering::Relaxed), 2);
-    assert!(!wake.begin_turn());
-    wake.notify_frame();
-    assert!(wake.begin_turn());
-    assert!(!wake.begin_turn());
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    wake.begin_turn();
+    wake.notify();
+    assert_eq!(count.load(Ordering::Relaxed), 2);
 }

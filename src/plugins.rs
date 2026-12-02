@@ -40,7 +40,7 @@ pub(crate) fn register_enabled(app: &OpenHarmonyApp) -> openharmony_ability::nap
         };
     }
     register!(
-        clipboard::ClipboardBridgePlugin::default(),
+        clipboard::ClipboardBridgePlugin,
         clipboard::ClipboardBridgePlugin
     );
     register!(url::UrlBridgePlugin, url::UrlBridgePlugin);
