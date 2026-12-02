@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# Stage and build the OpenHarmony HAP inside target/winit-demo-hap without
+# writing generated files or signing material into the source tree.
+set -euo pipefail
+
+signing_profile=""
+bundle_name=""
+cargo_args=()
+
+while (($# > 0)); do
+  case "$1" in
+    --signing-profile)
+      signing_profile="${2:?--signing-profile requires a file path}"
+      shift 2
+      ;;
+    --bundle-name)
+      bundle_name="${2:?--bundle-name requires a bundle name}"
+      shift 2
+      ;;
+    --)
+      shift
+      cargo_args+=("$@")
+      break
+      ;;
+    *)
+      cargo_args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+example_dir="$(cd "$(dirname "$0")" && pwd)"
+repo_dir="$(cd "$example_dir/../.." && pwd)"
+deveco="${DEVECO_HOME:-/Applications/DevEco-Studio.app/Contents}"
+
+export PATH="$deveco/tools/node/bin:$deveco/tools/ohpm/bin:$PATH"
+export JAVA_HOME="$deveco/jbr/Contents/Home"
+export DEVECO_SDK_HOME="$deveco/sdk"
+export OHOS_NDK_HOME="${OHOS_NDK_HOME:-$deveco/sdk/default/openharmony}"
+
+"$example_dir/build-ohos.sh" "${cargo_args[@]+"${cargo_args[@]}"}"
+
+cargo_target_dir="$(
+  cargo metadata --format-version 1 --no-deps --manifest-path "$example_dir/Cargo.toml" \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'
+)"
+so_path="$cargo_target_dir/aarch64-unknown-linux-ohos/release/libwinit_ohos_demo.so"
+if [[ ! -f "$so_path" ]]; then
+  echo "Expected compiled native library at $so_path" >&2
+  exit 1
+fi
+
+project_dir="$repo_dir/target/winit-demo-hap"
+mkdir -p "$project_dir"
+rm -rf \
+  "$project_dir/AppScope" \
+  "$project_dir/build" \
+  "$project_dir/build-profile.json5" \
+  "$project_dir/entry/build" \
+  "$project_dir/entry/libs" \
+  "$project_dir/entry/src"
+cp -R "$example_dir/ohos/." "$project_dir/"
+
+mkdir -p "$project_dir/entry/libs/arm64-v8a"
+cp "$so_path" "$project_dir/entry/libs/arm64-v8a/"
+printf 'sdk.dir=%s\n' "$deveco/sdk" > "$project_dir/local.properties"
+
+if [[ -n "$signing_profile" ]]; then
+  python3 - "$signing_profile" "$project_dir/build-profile.json5" <<'PY'
+import json, re, sys
+
+def strip_json5(text: str) -> str:
+    out = []
+    i = 0
+    in_str = False
+    esc = False
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+        else:
+            if ch == '"':
+                in_str = True
+                out.append(ch)
+                i += 1
+            elif text[i:i+2] == "//":
+                while i < n and text[i] != "\n":
+                    i += 1
+            elif text[i:i+2] == "/*":
+                end = text.find("*/", i + 2)
+                i = n if end == -1 else end + 2
+            else:
+                out.append(ch)
+                i += 1
+    cleaned = "".join(out)
+    return re.sub(r",(\s*[}\]])", r"\1", cleaned)
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+with open(src_path, "r", encoding="utf-8") as f:
+    src = json.loads(strip_json5(f.read()))
+with open(dst_path, "r", encoding="utf-8") as f:
+    dst = json.loads(strip_json5(f.read()))
+
+configs = src.get("app", {}).get("signingConfigs", [])
+if not configs:
+    raise SystemExit(f"No app.signingConfigs found in {src_path}")
+
+dst["app"]["signingConfigs"] = configs
+config_name = configs[0]["name"]
+for product in dst["app"].get("products", []):
+    product["signingConfig"] = config_name
+
+with open(dst_path, "w", encoding="utf-8") as f:
+    json.dump(dst, f, indent=2)
+    f.write("\n")
+PY
+fi
+
+if [[ -n "$bundle_name" ]]; then
+  python3 - "$bundle_name" "$project_dir/AppScope/app.json5" <<'PY'
+import json, sys
+
+bundle_name, app_json_path = sys.argv[1], sys.argv[2]
+with open(app_json_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+data["app"]["bundleName"] = bundle_name
+with open(app_json_path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PY
+fi
+
+cd "$project_dir"
+ohpm install --log_level warn
+"$deveco/tools/hvigor/bin/hvigorw" \
+  --mode module \
+  -p product=default \
+  -p module=entry@default \
+  -p buildMode=debug \
+  assembleHap \
+  --no-daemon
+
+if [[ -n "$signing_profile" ]]; then
+  hap_path="$project_dir/entry/build/default/outputs/default/entry-default-signed.hap"
+else
+  hap_path="$project_dir/entry/build/default/outputs/default/entry-default-unsigned.hap"
+fi
+printf '\nHAP: %s\n' "$hap_path"
