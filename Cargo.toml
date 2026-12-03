@@ -31,6 +31,7 @@ openharmony-ability = { version = "=1.0.0-beta.5", features = [
   "mouse",
   "drag",
   "stylus",
+  "api-26",
 ] }
 openharmony-ability-derive = "=1.0.0-beta.5"
 openharmony-ability-plugin-window = "=1.0.0-beta.5"
