@@ -1,4 +1,12 @@
 /target
+/examples/demo/target
 
+oh_modules/
+oh-package-lock.json5
+.hvigor/
+local.properties
+examples/demo/ohos/build/
+examples/demo/ohos/entry/build/
+examples/demo/ohos/entry/libs/
 
 .DS_Store

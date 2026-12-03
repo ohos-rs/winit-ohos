@@ -1,8 +1,9 @@
 //! Winit's OpenHarmony backend, driven by
 //! [`openharmony-ability`](https://docs.rs/openharmony-ability/).
 //!
-//! Create the event loop from the Ability initializer and supply its
-//! [`OpenHarmonyApp`].
+//! Create [`EventLoop`] via [`EventLoop::from_openharmony_app`] inside your
+//! `#[ability]` initializer and plug it into upstream Winit via
+//! `winit::event_loop::EventLoop::from_backend(Box::new(backend))`.
 //!
 #![cfg(target_env = "ohos")]
 
@@ -13,14 +14,12 @@ mod event_loop;
 pub mod events;
 pub mod file_access;
 mod frame;
-mod frame_demand;
+mod frame_request;
 mod geometry;
 mod ime_text;
 mod keycodes;
 mod main_wake;
 mod monitor;
-#[cfg(feature = "native-vsync")]
-mod native_frames;
 pub mod plugins;
 mod resize_settle;
 mod safe_area;
@@ -29,7 +28,9 @@ mod timer;
 mod window_lifecycle;
 mod window_status;
 
-use winit_core::event_loop::ActiveEventLoop as CoreActiveEventLoop;
+use winit_core::event_loop::{
+    ActiveEventLoop as CoreActiveEventLoop, EventLoopProvider as CoreEventLoopProvider,
+};
 use winit_core::window::Window as CoreWindow;
 
 use self::ability::{Configuration, OpenHarmonyApp, Rect};
@@ -38,16 +39,32 @@ pub use crate::event_loop::{
     PlatformSpecificWindowAttributes, Window,
 };
 
-/// Additional methods on [`EventLoop`] that are specific to OpenHarmony.
+/// Additional methods on [`EventLoop`] and `winit::event_loop::EventLoop::backend()`
+/// that are specific to OpenHarmony.
 pub trait EventLoopExtOpenHarmony {
     /// Get the [`OpenHarmonyApp`] which was used to create this event loop.
     fn openharmony_app(&self) -> &OpenHarmonyApp;
+}
+
+impl EventLoopExtOpenHarmony for dyn CoreEventLoopProvider + '_ {
+    fn openharmony_app(&self) -> &OpenHarmonyApp {
+        let event_loop = self
+            .cast_ref::<EventLoop>()
+            .expect("EventLoopProvider is not backed by winit-ohos");
+        &event_loop.openharmony_app
+    }
 }
 
 /// Additional methods on [`ActiveEventLoop`] that are specific to OpenHarmony.
 pub trait ActiveEventLoopExtOpenHarmony {
     /// Get the [`OpenHarmonyApp`] which was used to create this event loop.
     fn openharmony_app(&self) -> &OpenHarmonyApp;
+}
+
+impl ActiveEventLoopExtOpenHarmony for ActiveEventLoop {
+    fn openharmony_app(&self) -> &OpenHarmonyApp {
+        &self.app
+    }
 }
 
 impl ActiveEventLoopExtOpenHarmony for dyn CoreActiveEventLoop + '_ {
@@ -80,6 +97,9 @@ pub trait WindowExtOpenHarmony {
     fn content_rect(&self) -> Rect;
 
     fn config(&self) -> Configuration;
+
+    /// Returns the OpenHarmony WindowManager window ID once resolved.
+    fn real_window_id(&self) -> Option<i32>;
 }
 
 impl WindowExtOpenHarmony for dyn CoreWindow + '_ {
@@ -109,6 +129,13 @@ impl WindowExtOpenHarmony for dyn CoreWindow + '_ {
             .expect("Window is not backed by winit-ohos");
         window.config()
     }
+
+    fn real_window_id(&self) -> Option<i32> {
+        let window = self
+            .cast_ref::<Window>()
+            .expect("Window is not backed by winit-ohos");
+        window.real_window_id()
+    }
 }
 
 impl EventLoopExtOpenHarmony for EventLoop {
@@ -124,12 +151,18 @@ pub trait EventLoopBuilderExtOpenHarmony {
     fn with_openharmony_app(&mut self, app: OpenHarmonyApp) -> &mut Self;
 }
 
+impl EventLoopBuilderExtOpenHarmony for PlatformSpecificEventLoopAttributes {
+    fn with_openharmony_app(&mut self, app: OpenHarmonyApp) -> &mut Self {
+        self.openharmony_app = Some(app);
+        self
+    }
+}
+
 /// Re-export of the `openharmony-ability` API
 ///
-/// Winit re-exports the `openharmony-ability` API for convenient, version-aligned imports. Native
-/// module crates must still include the standard direct Ability and N-API dependencies required by
-/// the `#[ability]` macro expansion.
-///
+/// `winit-ohos` re-exports the `openharmony-ability` API for convenient, version-aligned
+/// imports. Native module crates must still include the standard direct Ability and N-API
+/// dependencies required by the `#[ability]` macro expansion.
 ///
 /// Applications can import both the Ability handle and derive macro from this module:
 /// ```rust

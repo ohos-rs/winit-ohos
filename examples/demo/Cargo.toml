@@ -1,0 +1,21 @@
+[package]
+name = "winit_ohos_demo"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+winit = { git = "https://github.com/rust-windowing/winit.git", rev = "733d415cc3501435f889ba47f91ca2e341a41635", default-features = false }
+winit-ohos = { path = "../..", features = ["extended-plugins"] }
+openharmony-ability = "=1.0.0-beta.5"
+openharmony-ability-derive = "=1.0.0-beta.5"
+napi-ohos = "1.2"
+napi-derive-ohos = "1.2"
+ohos-hilog-binding = { version = "0.2.5", features = ["log"] }
+log = "0.4"
+
+[build-dependencies]
+napi-build-ohos = "1.2"
