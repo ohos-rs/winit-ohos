@@ -140,6 +140,7 @@ struct WindowState {
     position: PhysicalPosition<i32>,
     scale_factor: f64,
     focused: bool,
+    focus_emitted: bool,
     visible: bool,
     theme: Option<Theme>,
     ime_capabilities: Option<ImeCapabilities>,
@@ -206,6 +207,7 @@ impl SharedWindowState {
                 // The display API may not be ready while `#[ability]` is still initializing.
                 scale_factor: 1.0,
                 focused: false,
+                focus_emitted: false,
                 visible,
                 theme: theme(app.config().color_mode),
                 ime_capabilities: None,
@@ -2013,6 +2015,7 @@ impl EventLoop {
         if !self.surface_available {
             self.surface_available = true;
             app.can_create_surfaces(&self.window_target);
+            self.sync_claimed_root_focus(app);
         }
         self.window_target.shared.request_redraw();
         if !uri.is_empty() || !parameters.is_empty() {
@@ -2071,6 +2074,40 @@ impl EventLoop {
         if !self.resumed {
             self.resumed = true;
             app.resumed(&self.window_target);
+            self.sync_claimed_root_focus(app);
+        }
+    }
+
+    fn sync_claimed_root_focus(&self, app: &mut dyn ApplicationHandler) {
+        if self.window_target.exiting() || !self.window_target.root_claimed.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(shared) = self
+            .window_target
+            .windows
+            .lock()
+            .unwrap()
+            .get(&GLOBAL_WINDOW)
+            .cloned()
+        else {
+            return;
+        };
+        let should_emit = {
+            let mut state = shared.lock();
+            if state.focused && !state.focus_emitted {
+                state.focus_emitted = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_emit {
+            app.window_event(
+                &self.window_target,
+                GLOBAL_WINDOW,
+                event::WindowEvent::Focused(true),
+            );
         }
     }
 
@@ -2088,17 +2125,30 @@ impl EventLoop {
                 continue;
             }
             let next = focused && id == self.current_window;
-            let changed = {
+            let claimed =
+                id != GLOBAL_WINDOW || self.window_target.root_claimed.load(Ordering::Acquire);
+            let (changed, emit) = {
                 let mut state = shared.lock();
                 let changed = state.focused != next;
                 state.focused = next;
-                changed
+                let emit = if claimed {
+                    if changed || (next && !state.focus_emitted) {
+                        state.focus_emitted = next;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    state.focus_emitted = false;
+                    false
+                };
+                (changed, emit)
             };
-            changes.push((id, next, changed));
+            changes.push((id, next, changed, emit));
         }
-        changes.sort_by_key(|(_, focused, _)| *focused);
-        for (id, focused, changed) in changes {
-            if changed {
+        changes.sort_by_key(|(_, focused, _, _)| *focused);
+        for (id, focused, changed, emit) in changes {
+            if emit {
                 app.window_event(
                     &self.window_target,
                     id,
@@ -2594,12 +2644,15 @@ impl Window {
             WindowId::from_raw(id as usize)
         };
         let shared = if root {
-            el.windows
+            let shared = el
+                .windows
                 .lock()
                 .unwrap()
                 .get(&GLOBAL_WINDOW)
                 .unwrap()
-                .clone()
+                .clone();
+            shared.lock().focus_emitted = false;
+            shared
         } else {
             let shared = Arc::new(SharedWindowState::new(
                 &el.app,
@@ -3454,9 +3507,8 @@ impl CoreWindow for Window {
         Ok(())
     }
 
-    fn show_window_menu(&self, position: Position) {
-        use crate::plugins::window::{WindowClient, WindowPromptAnchor, WindowPromptRequest};
-        let position = position.to_logical::<f64>(self.scale_factor());
+    fn show_window_menu(&self, _position: Position) {
+        use crate::plugins::window::{WindowClient, WindowPromptRequest};
         let app = self.app.clone();
         let id = self.id.into_raw() as i64;
         let maximized = self.is_maximized();
@@ -3469,7 +3521,6 @@ impl CoreWindow for Window {
                         window_id: id,
                         message: "Window".into(),
                         detail: None,
-                        level: 0,
                         buttons: vec![
                             "Minimize".into(),
                             if maximized { "Restore" } else { "Maximize" }.into(),
@@ -3483,11 +3534,7 @@ impl CoreWindow for Window {
                             "Cancel".into(),
                         ],
                         cancel_index: Some(4),
-                        anchor: Some(WindowPromptAnchor {
-                            x: position.x.max(0.0),
-                            y: position.y.max(0.0),
-                        }),
-                        appearance: None,
+                        cancel_on_touch_outside: true,
                     })
                     .await?;
                 match selected {

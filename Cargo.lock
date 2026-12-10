@@ -104,7 +104,8 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 [[package]]
 name = "dpi"
 version = "0.1.2"
-source = "git+https://github.com/rust-windowing/winit.git?rev=733d415cc3501435f889ba47f91ca2e341a41635#733d415cc3501435f889ba47f91ca2e341a41635"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "fdeflate"
@@ -385,9 +386,9 @@ dependencies = [
 
 [[package]]
 name = "ohos-arkui-binding"
-version = "0.6.2"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4ca77cd4fcf239a53b51029e691035a8f88a373dd6d255443dc13465d2c389e"
+checksum = "472fea7fa0996630cb986221a163931fc924394e719bea37b7f141086bd38e76"
 dependencies = [
  "bitflags 2.9.1",
  "log",
@@ -423,9 +424,9 @@ checksum = "22d658c88d3692ded92e2dc17912483950b8f3abee189c8a215a8e6e63dbdf29"
 
 [[package]]
 name = "ohos-arkui-sys"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6eec1dc201dc1351f7876200dffd66b380a235589b2a03b7df2bae1481a44681"
+checksum = "066381b4a1187f3ce23e868bf0cd62a44a8389998a8f58ece5153a4e8f49bb50"
 dependencies = [
  "napi-sys-ohos",
  "ohos-arkui-input-sys",
@@ -451,9 +452,9 @@ checksum = "be3125873f2c81c78eccc7b2f2a32e37943e1d2a35132848173ad783d5320b14"
 
 [[package]]
 name = "ohos-display-binding"
-version = "0.1.6"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a04568d9fef331b00bf2287b0dd618ae0b9977382b77d11097a15d5afbe7a2f4"
+checksum = "a9cf91200042b54f6fff99ebce9eb3b2d137aac393a069cd3181b7c7df69bbbd"
 dependencies = [
  "ohos-display-sys",
  "ohos-enum-derive",
@@ -467,9 +468,9 @@ checksum = "fa6cca5bbc6612f386af26a41f458913aa6b9a06b90bcff36fb8a436f6996e7c"
 
 [[package]]
 name = "ohos-drawing-binding"
-version = "0.2.10"
+version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce5678a5ac351cf9c2fc5014b087cf54e38394a43f828f1ac90d0c15f37fc4e7"
+checksum = "77fe7106290f36a48bf9eb77e5d2477e0b1f4eebbc859c10ec83c692beb28ed5"
 dependencies = [
  "ohos-enum-derive",
  "ohos-native-drawing-sys",
@@ -489,9 +490,9 @@ dependencies = [
 
 [[package]]
 name = "ohos-fileshare-binding"
-version = "0.2.4"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45545d13decec4fa004a4bab68c8bb47261f4ea1ace569b61b3e1e4c59024330"
+checksum = "3770cc27063c058ea5e0cbd0afb1d5dab6fc2b4b940e63231e6261ca60fb3dfc"
 dependencies = [
  "libc",
  "ohos-fileshare-sys",
@@ -505,9 +506,9 @@ checksum = "72c2f1a2d92e939305ba7b331a0f9a027c9f84878d706c179713bf0d94ae28d4"
 
 [[package]]
 name = "ohos-fileuri-binding"
-version = "0.1.0"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39c712bf9dea520d9c9b61dc85b7754aa9b5f794e557491d75aeff0a9d3c21f1"
+checksum = "bf58cb05d15973acfa6934f6b8e15f5e7478c09527f86743abec42dd75422c6a"
 dependencies = [
  "libc",
  "ohos-fileuri-sys",
@@ -515,9 +516,9 @@ dependencies = [
 
 [[package]]
 name = "ohos-fileuri-sys"
-version = "0.1.0"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fac3513e95fb94a87fded0d881e1c2c3bc9e482943c00543a6af349f6fad687"
+checksum = "8f27ab598266685f09d91fcf5b92d26ae7fc30ffc049349703a7ee5bb995b0d7"
 
 [[package]]
 name = "ohos-hilog-binding"
@@ -550,9 +551,9 @@ dependencies = [
 
 [[package]]
 name = "ohos-image-native-binding"
-version = "0.0.8"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99ea00b7c1ea1e69b9c147ebeab54926fb576a81bcdada0fff11b76b40da1a3d"
+checksum = "8fb3a092294783240dccaf2167b101b1bf2d383a44b3c5ca5fee45635354886c"
 dependencies = [
  "libc",
  "napi-sys-ohos",
@@ -565,9 +566,9 @@ dependencies = [
 
 [[package]]
 name = "ohos-image-native-sys"
-version = "0.0.5"
+version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ec4c6bbd3d73f0240554856df008ae23e36329dc8c3b01679ca6a01590fd56c"
+checksum = "7855f1b2890703d1249c154a8206a14ed1734618ac2177db4d319d80363c4ff0"
 dependencies = [
  "napi-sys-ohos",
  "ohos-native-buffer-sys",
@@ -619,9 +620,9 @@ checksum = "8cf38704ff06be3ca77de9595511c6462dc3c4f3cc02ebe0c0b5fa10aecc3357"
 
 [[package]]
 name = "ohos-multi-modal-input-sys"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0c4d0a6f6f4144c2271414f64f50dc9757e9bc4a31a4a88e0b077a879871ab0"
+checksum = "74b643cfc1d62e5f3eba8effd4b6f93cd360cd28e7c9e59ce0314f12e57ba1db"
 dependencies = [
  "ohos-image-native-sys",
 ]
@@ -644,9 +645,9 @@ checksum = "b6ba945cd0cf39746f6f364709ac5a9f6850e59b6d226d7a0d970d65e5ebd2d5"
 
 [[package]]
 name = "ohos-native-drawing-sys"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dabfdf9c2eb222f087a8148c5e0fbbfa232e32d261ad3f6dd0edaa32168f11ca"
+checksum = "cd7f1da47e1fec4c0418438135ba47dd9fc28b9adc77ca91e2aa4e1e46448331"
 dependencies = [
  "ohos-image-native-sys",
  "ohos-image-sys",
@@ -654,9 +655,9 @@ dependencies = [
 
 [[package]]
 name = "ohos-native-pasteboard-sys"
-version = "0.1.5"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b3d84d7a3bba11260b75da630eea8b80dd7ce30ef04a0aa08e0f30db944b0c9"
+checksum = "75263c57f264a0ffeb2c9208c5396fc7df5d31748a57db7ebd1d60e381b9db88"
 dependencies = [
  "ohos-udmf-sys",
 ]
@@ -681,9 +682,9 @@ dependencies = [
 
 [[package]]
 name = "ohos-native-window-manager-sys"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4ad126474d6a8a09612bd09369edb2b37b897683f673a4c5f41ed558dca65c1"
+checksum = "e5ece4511afcda2a0612d665665c52d2118dd5bd7a8d34b5e5863e34da50f566"
 dependencies = [
  "ohos-multi-modal-input-sys",
 ]
@@ -699,10 +700,11 @@ dependencies = [
 
 [[package]]
 name = "ohos-pasteboard-binding"
-version = "0.0.8"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09c43eb2b5f396d530db716706ef422ba69e2c553d56950e2c6389e47bfa6059"
+checksum = "477a52496bcb36ad8a9477eae19509f6818e1e012d41ff9f907ffef09c74444e"
 dependencies = [
+ "ohos-enum-derive",
  "ohos-native-pasteboard-sys",
  "ohos-udmf-binding",
 ]
@@ -725,11 +727,13 @@ checksum = "142833ad305926735317dd589fed25980ccc6a82d9d21dbee36f9c4a76b42ac6"
 
 [[package]]
 name = "ohos-resource-manager-binding"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0491b4fa994dba391abe08ceee407285a023de53bed0a43752314b0be1336c84"
+checksum = "2358ddcf48c4adb06213a4dd7df7a20a8f105cbafa6746d429d11686cc059b20"
 dependencies = [
+ "libc",
  "napi-ohos",
+ "ohos-enum-derive",
  "ohos-resource-manager-sys",
 ]
 
@@ -744,9 +748,9 @@ dependencies = [
 
 [[package]]
 name = "ohos-udmf-binding"
-version = "0.0.8"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f802a13e4503ffa2ae3a10a67182f733d08bd5f0a90664ef925f79494d53f34f"
+checksum = "8895443e5e305d76e4f19c24c61136a5e25aebda40317e648dddddf2dcbc1425"
 dependencies = [
  "ohos-enum-derive",
  "ohos-image-native-binding",
@@ -755,9 +759,9 @@ dependencies = [
 
 [[package]]
 name = "ohos-udmf-sys"
-version = "0.0.5"
+version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb0fbdf76430b57da06eee20dd9e8197acce4c561006ddc1f438979b67b04a66"
+checksum = "bf00261d3d3fd5c7adebf8561c5f2febbf032d943225c73754fbddd431b242e4"
 dependencies = [
  "ohos-image-native-sys",
 ]
@@ -773,9 +777,9 @@ dependencies = [
 
 [[package]]
 name = "ohos-window-manager-binding"
-version = "0.1.2"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9e09753a593f8163428320183715d7856d23a2402a6124a10df5c6ea46b8dd5"
+checksum = "5d206817c5d83a41a68be3c6e9ffc8eb21047ae236f84fd812fd018ad38c28d3"
 dependencies = [
  "ohos-enum-derive",
  "ohos-image-native-binding",
@@ -785,9 +789,9 @@ dependencies = [
 
 [[package]]
 name = "ohos-xcomponent-binding"
-version = "0.6.2"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9e8c7a0ed9c40af653e27091d86b02f3fd7bfafee9c0d66b97e93c3e4429399"
+checksum = "0843a69b6f8304c92b0700bd290f3425452ab7b917b0d7c09e66b1164e73cd58"
 dependencies = [
  "napi-derive-ohos",
  "napi-ohos",
@@ -802,9 +806,9 @@ dependencies = [
 
 [[package]]
 name = "ohos-xcomponent-sys"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b21c83d6ca2661dee4dc2be822e318abbe5ded07ca3ba745ca8089ee24f91ece"
+checksum = "f9321a352ea180c47f68532a130d1f2eabd8a5ca04e77af18dc46e3fc1cd135e"
 dependencies = [
  "ohos-accessibility-sys",
  "ohos-arkui-input-sys",
@@ -819,9 +823,9 @@ checksum = "42f5e15c9953c5e4ccceeb2e7382a716482c34515315f7b03532b8b4e8393d2d"
 
 [[package]]
 name = "openharmony-ability"
-version = "1.0.0-beta.5"
+version = "1.0.0-beta.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d65db22273d3afdef8fd8eb9411546243aae365236829e67a8deca79eed5f1"
+checksum = "cb0081dff8bbb05e23d56bb0ad7e54a873887b4dc416ea3eb2d4720dc95c3dce"
 dependencies = [
  "futures-channel",
  "log",
@@ -857,9 +861,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-accessibility"
-version = "1.0.0-beta.5"
+version = "1.0.0-beta.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6486c404c42e77b9c0ede9c6c8904a85c18f5db1d5c2b446a7d7ba824eec261a"
+checksum = "21076b62299060b9810e5ac3023cc995a0974e726fd46d7e9bd017dc3f596223"
 dependencies = [
  "log",
  "napi-derive-ohos",
@@ -869,9 +873,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-app-control"
-version = "1.0.0-beta.5"
+version = "1.0.0-beta.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4769f14c0e9635089a94187e9c44222af306778309982f0bd82f049d2a67f1b"
+checksum = "e1f799c5367ba0115eb14780384146c911bd87d9038d04f06feebba3b04a6c27"
 dependencies = [
  "napi-derive-ohos",
  "napi-ohos",
@@ -880,9 +884,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-clipboard"
-version = "1.0.0-beta.5"
+version = "1.0.0-beta.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fe85fd55b752976b979461953c313e554eacd17a0d19115fde2cd5e603ec008"
+checksum = "87d23a93eb876e5f35e87e4a9d44364684d1ea2f283369504b46add1eca0d191"
 dependencies = [
  "napi-derive-ohos",
  "napi-ohos",
@@ -894,9 +898,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-files"
-version = "1.0.0-beta.5"
+version = "1.0.0-beta.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7e44e60d302d84ea28161fbabbf2e2f9217d282ce2bdddd60f01d819ed78635"
+checksum = "a87e140e0d70a41ca939c83efd2d714148b2b1eb91a8600da44fa94288465b11"
 dependencies = [
  "napi-derive-ohos",
  "napi-ohos",
@@ -905,9 +909,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-menu"
-version = "1.0.0-beta.5"
+version = "1.0.0-beta.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7249e7a2c0d8ed02745c9c93337bdc7b7e5bdf0e70d37944a4180a487133756"
+checksum = "b0618bd7d051f72a9cc09a9cab3bc657193ea663204c084271bd94ef7b17862f"
 dependencies = [
  "crossbeam-channel",
  "napi-derive-ohos",
@@ -919,9 +923,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-notification"
-version = "1.0.0-beta.5"
+version = "1.0.0-beta.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ffb1b97ae77ca02fcffeb7c94279017058a95b694f461b040bf01a410d230a6"
+checksum = "067950865cead4f635f52cd7a1e8833288e9ada4d9a854aebdbd869731847d99"
 dependencies = [
  "napi-derive-ohos",
  "napi-ohos",
@@ -930,9 +934,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-permission"
-version = "1.0.0-beta.5"
+version = "1.0.0-beta.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3084417281b05519b10aca71d313794cdb1176459d6ee72944923f0f26cf407"
+checksum = "6022d55922e5655e8c4950672f07c568e5882d9d32772b5b73bf977f612b4652"
 dependencies = [
  "napi-derive-ohos",
  "napi-ohos",
@@ -941,9 +945,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-process"
-version = "1.0.0-beta.5"
+version = "1.0.0-beta.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ee3500d9568e5e44d67a3856a02924fe266b2a571beac1898d8ea0f0c0b70fa"
+checksum = "1a1c6485f74c7a8a2c9bf5d0490199dfe7b238bc203e67fbbd499515c7270fca"
 dependencies = [
  "napi-derive-ohos",
  "napi-ohos",
@@ -952,9 +956,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-system-state"
-version = "1.0.0-beta.5"
+version = "1.0.0-beta.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a26cf57d26b4c7e55226913b1b1c766c4f2331db42d00743aee383cb47611596"
+checksum = "0c9e415e93beb3a1b39d40787b008998b56b581be5a79746d67aebc24bf0a070"
 dependencies = [
  "crossbeam-channel",
  "napi-derive-ohos",
@@ -964,9 +968,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-url"
-version = "1.0.0-beta.5"
+version = "1.0.0-beta.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891de71b5f9160b44ca4f6fc8759b79e95e70bb6343b8b9d949df457547f0952"
+checksum = "526099517ff2189f86664cde2dd26df62ba4fd0623097b888a6a3755cabdb4dc"
 dependencies = [
  "napi-derive-ohos",
  "napi-ohos",
@@ -975,9 +979,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-window"
-version = "1.0.0-beta.5"
+version = "1.0.0-beta.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f85c80fe2b8a4193f6b753e56051770701800da65a0f4a525c7fe75fc656c83e"
+checksum = "0b049d53b4757922b7bce8275de80af398d59ab75dab335668cafb4d686d283f"
 dependencies = [
  "napi-derive-ohos",
  "napi-ohos",
@@ -986,9 +990,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.16"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b3cff922bd51709b605d9ead9aa71031d81447142d828eb4a6eba76fe619f9b"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "png"
@@ -1047,9 +1051,9 @@ checksum = "56e6fa9c48d24d85fb3de5ad847117517440f6beceb7798af16b4a87d616b8d0"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -1057,18 +1061,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1256,8 +1260,9 @@ checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
 name = "winit-core"
-version = "0.31.0-beta.4"
-source = "git+https://github.com/rust-windowing/winit.git?rev=733d415cc3501435f889ba47f91ca2e341a41635#733d415cc3501435f889ba47f91ca2e341a41635"
+version = "0.31.0-beta.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7b3c1dacf3fe98d1f23dee37818240febd024fb2b4e1f25317f5319ed9630bd"
 dependencies = [
  "bitflags 2.9.1",
  "cursor-icon",
@@ -1270,13 +1275,12 @@ dependencies = [
 
 [[package]]
 name = "winit-ohos"
-version = "0.31.0-beta.4"
+version = "0.31.0-beta.5"
 dependencies = [
  "crossbeam-channel",
  "dpi",
  "futures-channel",
  "futures-executor",
- "ohos-arkui-binding",
  "ohos-display-sys",
  "ohos-fileshare-binding",
  "ohos-fileuri-binding",
