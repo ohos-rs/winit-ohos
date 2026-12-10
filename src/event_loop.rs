@@ -3454,9 +3454,8 @@ impl CoreWindow for Window {
         Ok(())
     }
 
-    fn show_window_menu(&self, position: Position) {
-        use crate::plugins::window::{WindowClient, WindowPromptAnchor, WindowPromptRequest};
-        let position = position.to_logical::<f64>(self.scale_factor());
+    fn show_window_menu(&self, _position: Position) {
+        use crate::plugins::window::{WindowClient, WindowPromptRequest};
         let app = self.app.clone();
         let id = self.id.into_raw() as i64;
         let maximized = self.is_maximized();
@@ -3469,7 +3468,6 @@ impl CoreWindow for Window {
                         window_id: id,
                         message: "Window".into(),
                         detail: None,
-                        level: 0,
                         buttons: vec![
                             "Minimize".into(),
                             if maximized { "Restore" } else { "Maximize" }.into(),
@@ -3483,11 +3481,7 @@ impl CoreWindow for Window {
                             "Cancel".into(),
                         ],
                         cancel_index: Some(4),
-                        anchor: Some(WindowPromptAnchor {
-                            x: position.x.max(0.0),
-                            y: position.y.max(0.0),
-                        }),
-                        appearance: None,
+                        cancel_on_touch_outside: true,
                     })
                     .await?;
                 match selected {

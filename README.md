@@ -9,23 +9,23 @@ Winit facade (`default-features = false` on OpenHarmony so Winit does not pull
 desktop X11/Wayland dependencies) and plug `winit-ohos` in as an external
 `EventLoopProvider` via `EventLoop::from_backend` — no Winit fork or `[patch]`
 overrides are required. Native module crates also declare the Ability and N-API
-dependencies required by `#[ability]`. Keep Ability, its derive crate and plugins
-aligned at `=1.0.0-beta.5`.
+dependencies required by `#[ability]`. Keep `openharmony-ability` at `=1.0.0-beta.6`
+(with `openharmony-ability-derive = "=1.0.0-beta.5"`) and the ArkTS `@ohos-rs/ability*`
+HAR dependencies aligned at `1.0.0-beta.8`.
 
-This branch targets upstream Winit `0.31.0-beta.4` mainline at revision
-`733d415cc3501435f889ba47f91ca2e341a41635`, which includes `EventLoop::from_backend`
-and `dyn`-compatible `EventLoopProvider`.
+This release targets upstream Winit `0.31.0-beta.5` from crates.io, which includes
+`EventLoop::from_backend` and `dyn`-compatible `EventLoopProvider`.
 
 ```toml
 [dependencies]
 log = "0.4"
 napi-ohos = "1.2"
 napi-derive-ohos = "1.2"
-openharmony-ability = "=1.0.0-beta.5"
-winit = { git = "https://github.com/rust-windowing/winit.git", rev = "733d415cc3501435f889ba47f91ca2e341a41635", default-features = false }
+openharmony-ability = "=1.0.0-beta.6"
+winit = { version = "=0.31.0-beta.5", default-features = false }
 
 [target.'cfg(target_env = "ohos")'.dependencies]
-winit-ohos = { git = "https://github.com/ohos-rs/winit-ohos.git" }
+winit-ohos = "=0.31.0-beta.5"
 
 [build-dependencies]
 napi-build-ohos = "1.2"
@@ -96,7 +96,7 @@ Enable optional backend features directly on the `winit-ohos` dependency:
 
 ```toml
 [target.'cfg(target_env = "ohos")'.dependencies]
-winit-ohos = { git = "https://github.com/ohos-rs/winit-ohos.git", features = ["extended-plugins"] }
+winit-ohos = { version = "=0.31.0-beta.5", features = ["extended-plugins"] }
 ```
 
 ## Platform plugins

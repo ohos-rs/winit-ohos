@@ -1,6 +1,6 @@
 [package]
 name = "winit-ohos"
-version = "0.31.0-beta.4"
+version = "0.31.0-beta.5"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -21,12 +21,12 @@ extended-plugins = [
 ]
 
 [dependencies]
-winit-core = { version = "=0.31.0-beta.4", git = "https://github.com/rust-windowing/winit.git", rev = "733d415cc3501435f889ba47f91ca2e341a41635" }
+winit-core = "=0.31.0-beta.5"
 tracing = { version = "0.1.40", default-features = false, features = ["log"] }
-dpi = { version = "=0.1.2", git = "https://github.com/rust-windowing/winit.git", rev = "733d415cc3501435f889ba47f91ca2e341a41635" }
+dpi = "0.1.2"
 rwh_06 = { package = "raw-window-handle", version = "0.6", features = ["std"] }
 
-openharmony-ability = { version = "=1.0.0-beta.5", features = [
+openharmony-ability = { version = "=1.0.0-beta.6", features = [
   "keyboard",
   "mouse",
   "drag",
@@ -34,33 +34,30 @@ openharmony-ability = { version = "=1.0.0-beta.5", features = [
   "api-26",
 ] }
 openharmony-ability-derive = "=1.0.0-beta.5"
-openharmony-ability-plugin-window = "=1.0.0-beta.5"
+openharmony-ability-plugin-window = "=1.0.0-beta.8"
 
 futures-executor = { version = "0.3", features = ["thread-pool"] }
 futures-channel = "0.3"
 ohos-fileuri-binding = "0.1"
 ohos-fileshare-binding = "0.2.4"
-openharmony-ability-plugin-clipboard = "=1.0.0-beta.5"
-openharmony-ability-plugin-url = "=1.0.0-beta.5"
-openharmony-ability-plugin-files = "=1.0.0-beta.5"
-openharmony-ability-plugin-app-control = "=1.0.0-beta.5"
+openharmony-ability-plugin-clipboard = "=1.0.0-beta.6"
+openharmony-ability-plugin-url = "=1.0.0-beta.6"
+openharmony-ability-plugin-files = "=1.0.0-beta.7"
+openharmony-ability-plugin-app-control = "=1.0.0-beta.6"
 ohos-native-window-binding = { version = "0.3.5", features = ["api-13"] }
 ohos-qos-binding = "0.2"
-# Pin transitive bindings to releases compatible with openharmony-ability 1.0.0-beta.5
-# (which expects ohos-udmf-binding 0.0.8 and ohos-image-native-binding 0.0.8).
-ohos-arkui-binding = { version = ">=0.6.0, <=0.6.2", default-features = false }
-ohos-window-manager-binding = { version = "=0.1.2", features = ["api-22"] }
+ohos-window-manager-binding = { version = "0.1.5", features = ["api-22"] }
 
 ohos-display-sys = { version = "0.1.4", features = ["api-14"] }
 ohos-vsync-binding = { version = "0.3.2", default-features = false, features = [
   "api-20",
 ] }
 
-openharmony-ability-plugin-permission = "=1.0.0-beta.5"
+openharmony-ability-plugin-permission = "=1.0.0-beta.6"
 
 crossbeam-channel = { version = "0.5", optional = true }
-openharmony-ability-plugin-menu = { version = "=1.0.0-beta.5", optional = true }
-openharmony-ability-plugin-notification = { version = "=1.0.0-beta.5", optional = true }
-openharmony-ability-plugin-process = { version = "=1.0.0-beta.5", optional = true }
-openharmony-ability-plugin-system-state = { version = "=1.0.0-beta.5", optional = true }
-openharmony-ability-plugin-accessibility = { version = "=1.0.0-beta.5", optional = true }
+openharmony-ability-plugin-menu = { version = "=1.0.0-beta.6", optional = true }
+openharmony-ability-plugin-notification = { version = "=1.0.0-beta.8", optional = true }
+openharmony-ability-plugin-process = { version = "=1.0.0-beta.6", optional = true }
+openharmony-ability-plugin-system-state = { version = "=1.0.0-beta.8", optional = true }
+openharmony-ability-plugin-accessibility = { version = "=1.0.0-beta.6", optional = true }
