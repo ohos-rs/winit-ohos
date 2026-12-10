@@ -30,25 +30,23 @@ pub fn persist_paths(uris: &[String], writable: bool) -> Result<Vec<PathBuf>, St
             operation_mode: if writable { 3 } else { 1 },
         })
         .collect();
-    match permissions::persist_permission(&policies) {
-        Ok(failed) => {
-            if !failed.is_empty() {
-                tracing::warn!("Cannot persist selected file permissions: {failed:?}");
-                policies.retain(|policy| !failed.iter().any(|error| error.uri == policy.uri));
-            }
-            if !policies.is_empty() {
-                match permissions::activate_permission(&policies) {
-                    Ok(failed) if !failed.is_empty() => {
-                        tracing::warn!("Cannot activate selected file permissions: {failed:?}")
-                    }
-                    Err(error) => {
-                        tracing::warn!("Cannot activate selected file permissions: {error}")
-                    }
-                    _ => {}
-                }
+    let should_activate = match permissions::persist_permission(&policies) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!("Cannot persist selected file permissions: {error}");
+            let failed = error.policy_errors();
+            if failed.is_empty() {
+                false
+            } else {
+                policies.retain(|policy| !failed.iter().any(|item| item.uri == policy.uri));
+                !policies.is_empty()
             }
         }
-        Err(error) => tracing::warn!("Cannot persist selected file permissions: {error}"),
+    };
+    if should_activate {
+        if let Err(error) = permissions::activate_permission(&policies) {
+            tracing::warn!("Cannot activate selected file permissions: {error}");
+        }
     }
     Ok(paths)
 }

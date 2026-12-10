@@ -38,14 +38,14 @@ openharmony-ability-plugin-window = "=1.0.0-beta.8"
 
 futures-executor = { version = "0.3", features = ["thread-pool"] }
 futures-channel = "0.3"
-ohos-fileuri-binding = "0.1"
-ohos-fileshare-binding = "0.2.4"
+ohos-fileuri-binding = "0.2.5"
+ohos-fileshare-binding = "0.3.0"
 openharmony-ability-plugin-clipboard = "=1.0.0-beta.6"
 openharmony-ability-plugin-url = "=1.0.0-beta.6"
 openharmony-ability-plugin-files = "=1.0.0-beta.7"
 openharmony-ability-plugin-app-control = "=1.0.0-beta.6"
 ohos-native-window-binding = { version = "0.3.5", features = ["api-13"] }
-ohos-qos-binding = "0.2"
+ohos-qos-binding = "0.2.5"
 ohos-window-manager-binding = { version = "0.1.5", features = ["api-22"] }
 
 ohos-display-sys = { version = "0.1.4", features = ["api-14"] }

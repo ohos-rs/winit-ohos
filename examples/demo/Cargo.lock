@@ -844,9 +844,9 @@ dependencies = [
 
 [[package]]
 name = "ohos-fileshare-binding"
-version = "0.2.4"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45545d13decec4fa004a4bab68c8bb47261f4ea1ace569b61b3e1e4c59024330"
+checksum = "3770cc27063c058ea5e0cbd0afb1d5dab6fc2b4b940e63231e6261ca60fb3dfc"
 dependencies = [
  "libc",
  "ohos-fileshare-sys",
@@ -860,9 +860,9 @@ checksum = "72c2f1a2d92e939305ba7b331a0f9a027c9f84878d706c179713bf0d94ae28d4"
 
 [[package]]
 name = "ohos-fileuri-binding"
-version = "0.1.0"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39c712bf9dea520d9c9b61dc85b7754aa9b5f794e557491d75aeff0a9d3c21f1"
+checksum = "bf58cb05d15973acfa6934f6b8e15f5e7478c09527f86743abec42dd75422c6a"
 dependencies = [
  "libc",
  "ohos-fileuri-sys",
@@ -870,9 +870,9 @@ dependencies = [
 
 [[package]]
 name = "ohos-fileuri-sys"
-version = "0.1.0"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fac3513e95fb94a87fded0d881e1c2c3bc9e482943c00543a6af349f6fad687"
+checksum = "8f27ab598266685f09d91fcf5b92d26ae7fc30ffc049349703a7ee5bb995b0d7"
 
 [[package]]
 name = "ohos-hilog-binding"

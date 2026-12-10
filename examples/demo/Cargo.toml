@@ -14,7 +14,7 @@ openharmony-ability = "=1.0.0-beta.6"
 openharmony-ability-derive = "=1.0.0-beta.5"
 napi-ohos = "1.2"
 napi-derive-ohos = "1.2"
-ohos-hilog-binding = { version = "0.2.5", features = ["log"] }
+ohos-hilog-binding = { version = "0.2.6", features = ["log"] }
 log = "0.4"
 
 [build-dependencies]
