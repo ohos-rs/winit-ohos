@@ -92,41 +92,55 @@ pub enum QosLevel {
 }
 
 struct NativeWindowState {
-    surface_id: Result<u64, ()>,
-    buffer_queue_size: Result<i32, ()>,
+    surface_id: Result<u64, MockError>,
+    buffer_queue_size: Result<i32, MockError>,
     timestamps: Vec<i64>,
     released: bool,
 }
 
 pub struct NativeWindow(Arc<Mutex<NativeWindowState>>);
 
+#[derive(Debug, Copy, Clone)]
+pub struct MockError;
+
 impl NativeWindow {
     /// # Safety
     /// Test stub interprets `ptr` as an index (`1..=N`) into `NATIVE.windows`.
-    pub unsafe fn retain_from_ptr(ptr: NonNull<c_void>) -> Result<Self, ()> {
+    pub unsafe fn retain_from_ptr(ptr: NonNull<c_void>) -> Result<Self, MockError> {
         let index = ptr.as_ptr() as usize;
         NATIVE.with_borrow(|runtime| {
             runtime
                 .windows
-                .get(index.checked_sub(1).ok_or(())?)
+                .get(index.checked_sub(1).ok_or(MockError)?)
                 .cloned()
                 .map(NativeWindow)
-                .ok_or(())
+                .ok_or(MockError)
         })
     }
 
-    pub fn surface_id(&self) -> Result<u64, ()> {
+    pub fn raw(&self) -> *mut c_void {
+        NATIVE.with_borrow(|runtime| {
+            (runtime
+                .windows
+                .iter()
+                .position(|w| Arc::ptr_eq(w, &self.0))
+                .unwrap()
+                + 1) as *mut c_void
+        })
+    }
+
+    pub fn surface_id(&self) -> Result<u64, MockError> {
         self.0.lock().unwrap().surface_id
     }
 
-    pub fn buffer_queue_size(&self) -> Result<i32, ()> {
+    pub fn buffer_queue_size(&self) -> Result<i32, MockError> {
         self.0.lock().unwrap().buffer_queue_size
     }
 
-    pub fn set_desired_present_timestamp(&self, ts: i64) -> Result<(), ()> {
+    pub fn set_desired_present_timestamp(&self, ts: i64) -> Result<(), MockError> {
         let fail = NATIVE.with_borrow(|runtime| runtime.fail_present_timestamp);
         if fail {
-            return Err(());
+            return Err(MockError);
         }
         self.0.lock().unwrap().timestamps.push(ts);
         Ok(())
@@ -139,14 +153,14 @@ impl Drop for NativeWindow {
     }
 }
 
-pub fn set_thread_qos(level: QosLevel) -> Result<(), ()> {
+pub fn set_thread_qos(level: QosLevel) -> Result<(), MockError> {
     NATIVE.with_borrow_mut(|runtime| {
         runtime.qos_events.push(Some(level));
         Ok(())
     })
 }
 
-pub fn reset_thread_qos() -> Result<(), ()> {
+pub fn reset_thread_qos() -> Result<(), MockError> {
     NATIVE.with_borrow_mut(|runtime| {
         runtime.qos_events.push(None);
         Ok(())
@@ -249,7 +263,10 @@ fn reset_runtime() {
     NATIVE.with_borrow_mut(|runtime| *runtime = NativeRuntime::default());
 }
 
-fn add_mock_window(surface_id: Result<u64, ()>, buffer_queue_size: Result<i32, ()>) -> *mut c_void {
+fn add_mock_window(
+    surface_id: Result<u64, MockError>,
+    buffer_queue_size: Result<i32, MockError>,
+) -> *mut c_void {
     NATIVE.with_borrow_mut(|runtime| {
         runtime.windows.push(Arc::new(Mutex::new(NativeWindowState {
             surface_id,
@@ -316,7 +333,7 @@ fn attach_surface_binds_associated_vsync_and_gates_pacing_by_queue_size() {
 }
 
 #[test]
-fn begin_redraw_boosts_qos_and_ltpo_rate_then_cooldown_resets_them() {
+fn begin_redraw_hints_ltpo_rate_then_cooldown_resets_it() {
     reset_runtime();
     NATIVE.with_borrow_mut(|rt| rt.period_ns = 8_333_333);
     let wake = Arc::new(main_wake::MainWake::default());
@@ -331,7 +348,6 @@ fn begin_redraw_boosts_qos_and_ltpo_rate_then_cooldown_resets_them() {
     // Simulate LTPO reporting 60 Hz while idle: begin_redraw ramps to at least 120 Hz.
     scheduler.begin_redraw(pending.vsync_timestamp_ns, || 60);
 
-    assert_eq!(qos_events(), vec![Some(QosLevel::UserInteractive)]);
     let rates = receiver(1).lock().unwrap().rates.clone();
     assert_eq!(
         rates,
@@ -351,12 +367,10 @@ fn begin_redraw_boosts_qos_and_ltpo_rate_then_cooldown_resets_them() {
     // Within 150ms cooldown: stays boosted and returns deadline.
     let soon = Instant::now() + Duration::from_millis(20);
     assert!(scheduler.refresh_boost_cooldown(soon, || 120).is_some());
-    assert_eq!(qos_events(), vec![Some(QosLevel::UserInteractive)]);
 
-    // After 150ms cooldown: clears desired present timestamp (0), rate hint (0), and QoS.
+    // After 150ms cooldown, clear the presentation timestamp and rate hint.
     let expired = Instant::now() + Duration::from_millis(200);
     assert!(scheduler.refresh_boost_cooldown(expired, || 120).is_none());
-    assert_eq!(qos_events(), vec![Some(QosLevel::UserInteractive), None]);
     assert_eq!(
         receiver(1).lock().unwrap().rates.last().copied(),
         Some(OH_NativeVSync_ExpectedRateRange {
@@ -400,13 +414,13 @@ fn sync_delivery_deduplicates_until_invalidated_and_falls_back_on_vsync_failure(
     let app = OpenHarmonyApp::default();
     let wake = Arc::new(main_wake::MainWake::default());
     let scheduler = frame::FrameScheduler::new(0, wake);
-    scheduler.sync_delivery(&app, 0);
-    scheduler.sync_delivery(&app, 0);
+    scheduler.sync_delivery(&app, 0, true);
+    scheduler.sync_delivery(&app, 0, true);
     assert_eq!(app.delivery(0), Some(FrameInputDelivery::OnDemand));
     assert_eq!(app.delivery_calls(), 1);
 
     scheduler.invalidate_delivery();
-    scheduler.sync_delivery(&app, 0);
+    scheduler.sync_delivery(&app, 0, true);
     assert_eq!(app.delivery_calls(), 2);
 
     // Request failure marks scheduler unhealthy and falls back to Continuous delivery.
@@ -414,7 +428,7 @@ fn sync_delivery_deduplicates_until_invalidated_and_falls_back_on_vsync_failure(
     scheduler.set_active(true);
     scheduler.request_frame();
     assert!(!scheduler.healthy());
-    scheduler.sync_delivery(&app, 0);
+    scheduler.sync_delivery(&app, 0, true);
     assert_eq!(app.delivery(0), Some(FrameInputDelivery::Continuous));
     assert_eq!(app.delivery_calls(), 3);
 }
@@ -434,7 +448,6 @@ fn detach_and_deactivate_release_window_and_clear_boost() {
 
     scheduler.detach_surface();
     assert!(mock_window(0).lock().unwrap().released);
-    assert_eq!(qos_events(), vec![Some(QosLevel::UserInteractive), None]);
 }
 
 #[test]
@@ -451,4 +464,110 @@ fn main_wake_coalesces_notifications_until_begin_turn() {
     wake.begin_turn();
     wake.notify();
     assert_eq!(count.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn qos_is_shared_by_windows_on_the_same_ui_thread() {
+    reset_runtime();
+    let wake = Arc::new(main_wake::MainWake::default());
+    let a = frame::FrameScheduler::new(0, wake.clone());
+    let b = frame::FrameScheduler::new(1, wake);
+    let mut qos = frame::UiThreadQos::default();
+    for window in [&a, &b] {
+        window.set_active(true);
+        qos.set(true);
+        window.begin_redraw(0, || 60);
+    }
+    a.set_active(false);
+    qos.set(
+        [&a, &b]
+            .iter()
+            .any(|s| s.refresh_boost_cooldown(Instant::now(), || 60).is_some()),
+    );
+    qos.set(true);
+    b.begin_redraw(0, || 60);
+    assert_eq!(qos_events(), vec![Some(QosLevel::UserInteractive)]);
+    b.set_active(false);
+    qos.set(false);
+    assert_eq!(qos_events(), vec![Some(QosLevel::UserInteractive), None]);
+}
+
+#[test]
+fn inactive_fallback_is_on_demand_and_worker_redraw_wakes_the_ui_thread() {
+    reset_runtime();
+    NATIVE.with_borrow_mut(|rt| rt.fail_create = true);
+    let app = OpenHarmonyApp::default();
+    let wake = Arc::new(main_wake::MainWake::default());
+    let count = Arc::new(AtomicUsize::new(0));
+    let copy = count.clone();
+    wake.set_waker(move || {
+        copy.fetch_add(1, Ordering::Relaxed);
+    });
+    let scheduler = frame::FrameScheduler::new(0, wake);
+    scheduler.set_active(true);
+    scheduler.sync_delivery(&app, 0, true);
+    assert_eq!(app.delivery(0), Some(FrameInputDelivery::Continuous));
+    scheduler.set_active(false);
+    scheduler.sync_delivery(&app, 0, false);
+    assert_eq!(app.delivery(0), Some(FrameInputDelivery::OnDemand));
+    scheduler.set_active(true);
+    scheduler.request_redraw();
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn failed_surface_reassociation_uses_a_fresh_receiver() {
+    reset_runtime();
+    let scheduler = frame::FrameScheduler::new(0, Arc::new(main_wake::MainWake::default()));
+    scheduler.attach_surface(Some(add_mock_window(Ok(7), Ok(3))));
+    scheduler.set_active(true);
+    scheduler.request_frame();
+    let mut late = pop_callback(1);
+    scheduler.detach_surface();
+    NATIVE.with_borrow_mut(|rt| rt.fail_associated_create = true);
+    scheduler.attach_surface(Some(add_mock_window(Ok(9), Ok(3))));
+    scheduler.set_active(true);
+    scheduler.request_frame();
+    late(10);
+    assert!(scheduler.take_pending_for_redraw(Instant::now()).is_none());
+    assert!(receiver(1).lock().unwrap().callbacks.is_empty());
+    assert!(receiver(2).lock().unwrap().associated_surface_id.is_none());
+    pop_callback(2)(20);
+    assert_eq!(
+        scheduler
+            .take_pending_for_redraw(Instant::now())
+            .unwrap()
+            .vsync_timestamp_ns,
+        20
+    );
+}
+
+#[test]
+fn pacing_uses_measured_60hz_period_even_with_a_120hz_hint() {
+    reset_runtime();
+    NATIVE.with_borrow_mut(|rt| rt.period_ns = 16_666_666);
+    let scheduler = frame::FrameScheduler::new(0, Arc::new(main_wake::MainWake::default()));
+    scheduler.attach_surface(Some(add_mock_window(Ok(1), Ok(4))));
+    scheduler.set_active(true);
+    scheduler.begin_redraw(1_000_000_000, || 60);
+    assert_eq!(mock_window(0).lock().unwrap().timestamps[0], 1_024_999_999);
+}
+
+#[test]
+fn borrowed_handles_retain_each_exposed_native_object_once() {
+    reset_runtime();
+    let scheduler = frame::FrameScheduler::new(0, Arc::new(main_wake::MainWake::default()));
+    let mut retained = Vec::new();
+    let first = NonNull::new(add_mock_window(Ok(7), Ok(3))).unwrap();
+    scheduler.attach_surface(Some(first.as_ptr()));
+    assert!(scheduler.retain_handle(first, &mut retained));
+    assert!(scheduler.retain_handle(first, &mut retained));
+    scheduler.detach_surface();
+    assert!(!scheduler.retain_handle(first, &mut retained));
+    assert_eq!(retained.len(), 1);
+    let second = NonNull::new(add_mock_window(Ok(8), Ok(3))).unwrap();
+    scheduler.attach_surface(Some(second.as_ptr()));
+    assert!(!scheduler.retain_handle(first, &mut retained));
+    assert!(scheduler.retain_handle(second, &mut retained));
+    assert_eq!(retained.len(), 2);
 }

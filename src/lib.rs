@@ -7,7 +7,7 @@
 //!
 #![cfg(target_env = "ohos")]
 
-mod control_flow;
+mod clipboard;
 mod cursor;
 pub mod drag_drop;
 mod event_loop;
@@ -20,14 +20,18 @@ mod ime_text;
 mod keycodes;
 mod main_wake;
 mod monitor;
+mod mouse;
 pub mod plugins;
 mod resize_settle;
 mod safe_area;
 pub mod task;
 mod timer;
+mod transfer;
 mod window_lifecycle;
 mod window_status;
 
+use std::{future::Future, pin::Pin};
+use winit_core::error::OsError;
 use winit_core::event_loop::{
     ActiveEventLoop as CoreActiveEventLoop, EventLoopProvider as CoreEventLoopProvider,
 };
@@ -57,6 +61,45 @@ impl EventLoopExtOpenHarmony for dyn CoreEventLoopProvider + '_ {
 
 /// Additional methods on [`ActiveEventLoop`] that are specific to OpenHarmony.
 pub trait ActiveEventLoopExtOpenHarmony {
+    /// Ask OHOS for permission to read the clipboard, without reading it.
+    ///
+    /// Only call in response to an explicit paste action. The host must declare
+    /// `ohos.permission.READ_PASTEBOARD`, have the required signing entitlement
+    /// and register `PermissionPlugin`. An authorized system PasteButton is an
+    /// alternative for one-off pastes.
+    ///
+    /// Returns `Ok(true)` on grant, `Ok(false)` when access was not granted,
+    /// and an error for an invalid request or a bridge failure.
+    /// The future owns the bridge request and may run on [`task::spawn`]. A
+    /// positive result is not cached. Recheck focus before requesting the data.
+    fn request_clipboard_read_permission(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, OsError>> + Send>> {
+        use plugins::permission::PermissionExt;
+        let request = self
+            .openharmony_app()
+            .request_permission("ohos.permission.READ_PASTEBOARD");
+        Box::pin(async move {
+            let results = request
+                .await
+                .map_err(|error| OsError::new(line!(), file!(), error.reason.clone()))?;
+            match results.first().map(|result| result.code) {
+                Some(0) => Ok(true),
+                Some(-1) => Ok(false),
+                Some(2) => Err(OsError::new(
+                    line!(),
+                    file!(),
+                    "OHOS rejected READ_PASTEBOARD. Check module.json5 and signing profile ACL",
+                )),
+                _ => Err(OsError::new(
+                    line!(),
+                    file!(),
+                    "Unexpected OHOS clipboard permission result",
+                )),
+            }
+        })
+    }
+
     /// Get the [`OpenHarmonyApp`] which was used to create this event loop.
     fn openharmony_app(&self) -> &OpenHarmonyApp;
 }

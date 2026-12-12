@@ -1,4 +1,5 @@
-use winit_core::cursor::CursorIcon;
+use std::time::{Duration, Instant};
+use winit_core::cursor::{CursorAnimation, CursorIcon, CustomCursor, CustomCursorProvider};
 
 // Values from @ohos.multimodalInput.pointer.PointerStyle.
 pub(crate) fn style(icon: CursorIcon) -> i32 {
@@ -46,6 +47,35 @@ pub(crate) struct ImageCursor(pub winit_core::cursor::CursorImage);
 impl winit_core::cursor::CustomCursorProvider for ImageCursor {
     fn is_animated(&self) -> bool {
         false
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct AnimatedCursor(pub CursorAnimation);
+
+impl CustomCursorProvider for AnimatedCursor {
+    fn is_animated(&self) -> bool {
+        true
+    }
+}
+
+impl AnimatedCursor {
+    pub fn frame(&self, start: Instant, now: Instant) -> (CustomCursor, Option<Instant>) {
+        let frames = self.0.cursors();
+        let period = self.0.duration().as_nanos();
+        let phase = now.saturating_duration_since(start).as_nanos() % period;
+        let count = frames.len() as u128;
+        let index = phase * count / period;
+        let next = ((index + 1) * period).div_ceil(count);
+        // Sample the original timeline even when a slow bridge skips frames.
+        let delay = Duration::from_nanos((next - phase).min(u64::MAX as u128) as u64)
+            .max(Duration::from_millis(8));
+        let deadline = if count == 1 {
+            None
+        } else {
+            now.checked_add(delay)
+        };
+        (frames[index as usize].clone(), deadline)
     }
 }
 

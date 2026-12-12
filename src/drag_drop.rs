@@ -1,64 +1,29 @@
 //! Owned drag payloads; never retain callback-scoped native pointers.
+use crate::transfer::{next_id, Files};
 use openharmony_ability::{DragInputData, DragPhase, DragResponse};
-use std::{
-    collections::HashMap,
-    ops::ControlFlow,
-    sync::{
-        atomic::{AtomicI64, Ordering},
-        Arc,
-    },
-};
+use std::sync::Arc;
 use winit_core::{
-    data_transfer::{DataTransfer, DataTransferId, TransferType, TypeHint, TypedData},
+    data_transfer::{DataTransfer, DataTransferId, TransferType, TypeHint},
     error::{FetchError, OsError, TransferError, UnknownTransfer},
     event::WindowEvent,
     event_loop::{AsyncRequestSerial, DndAction},
     window::WindowId,
 };
 
-#[derive(Debug, Clone)]
-struct Files(Vec<String>);
-impl DataTransfer for Files {
-    fn for_each_available_type<'a>(
-        &'a self,
-        f: &mut dyn FnMut(&'a dyn TransferType) -> ControlFlow<()>,
-    ) {
-        let _ = f(&TypeHint::UriList);
-    }
-}
-impl TypedData for Files {
-    fn type_(&self) -> &dyn TransferType {
-        &TypeHint::UriList
-    }
-    fn try_read(&self) -> Option<Box<dyn std::io::BufRead>> {
-        Some(Box::new(std::io::Cursor::new(
-            self.0.join("\r\n").into_bytes(),
-        )))
-    }
-    fn try_as_string(&self) -> std::io::Result<String> {
-        Ok(self.0.join("\r\n"))
-    }
-    fn try_as_uris(&self) -> std::io::Result<Vec<String>> {
-        Ok(self.0.clone())
-    }
-}
 #[derive(Debug)]
 struct Incoming {
+    id: DataTransferId,
     window: WindowId,
     files: Files,
+    dropped: bool,
     response: DragResponse,
     accepted: Option<openharmony_ability::DragOperation>,
     requests: Vec<AsyncRequestSerial>,
 }
 #[derive(Debug, Default)]
 pub(crate) struct DragDrop {
-    incoming: HashMap<DataTransferId, Incoming>,
-    current: Option<DataTransferId>,
+    incoming: Option<Incoming>,
     pending: Vec<(WindowId, WindowEvent)>,
-}
-pub(crate) fn next_id() -> DataTransferId {
-    static NEXT: AtomicI64 = AtomicI64::new(1);
-    DataTransferId::from_raw(NEXT.fetch_add(1, Ordering::Relaxed))
 }
 impl DragDrop {
     pub fn event(
@@ -74,29 +39,28 @@ impl DragDrop {
         if drag.phase == DragPhase::Enter {
             let id = next_id();
             // Only one platform drag can be active. Release abandoned payloads.
-            self.incoming.clear();
-            self.current = Some(id);
-            self.incoming.insert(
+            self.incoming = Some(Incoming {
                 id,
-                Incoming {
-                    window,
-                    files: Files(drag.file_uris.clone()),
-                    response: drag.response.clone(),
-                    accepted: None,
-                    requests: Vec::new(),
-                },
-            );
+                dropped: false,
+                window,
+                files: Files(drag.file_uris.clone()),
+                response: drag.response.clone(),
+                accepted: None,
+                requests: Vec::new(),
+            });
             return vec![WindowEvent::DragEntered {
                 id,
                 position: Some(position),
             }];
         }
-        let Some(id) = self.current else {
+        let Some(incoming) = self
+            .incoming
+            .as_mut()
+            .filter(|v| v.window == window && !v.dropped)
+        else {
             return Vec::new();
         };
-        let Some(incoming) = self.incoming.get_mut(&id) else {
-            return Vec::new();
-        };
+        let id = incoming.id;
         incoming.response = drag.response.clone();
         if let Some(operation) = incoming.accepted {
             drag.response.accept_operation(operation);
@@ -109,10 +73,10 @@ impl DragDrop {
             }],
             DragPhase::Drop => {
                 if incoming.accepted.is_none() {
-                    self.current = None;
-                    self.incoming.remove(&id);
+                    self.incoming = None;
                     return vec![WindowEvent::DragLeft { id }];
                 }
+                incoming.dropped = true;
                 incoming.files = Files(drag.file_uris.clone());
                 for serial in incoming.requests.drain(..) {
                     self.pending.push((
@@ -130,16 +94,22 @@ impl DragDrop {
                 }]
             }
             DragPhase::Leave => {
-                self.current = None;
-                self.incoming.remove(&id);
+                self.incoming = None;
                 vec![WindowEvent::DragLeft { id }]
             }
             DragPhase::Enter => unreachable!(),
         }
     }
+    pub fn finish(&mut self, window: WindowId) {
+        if self.incoming.as_ref().is_some_and(|v| v.window == window) {
+            self.incoming = None;
+        }
+    }
+
     pub fn data(&self, id: DataTransferId) -> Result<Box<dyn DataTransfer>, UnknownTransfer> {
         self.incoming
-            .get(&id)
+            .as_ref()
+            .filter(|v| v.id == id)
             .map(|v| Box::new(v.files.clone()) as _)
             .ok_or(UnknownTransfer(id))
     }
@@ -150,14 +120,15 @@ impl DragDrop {
     ) -> Result<AsyncRequestSerial, FetchError> {
         let incoming = self
             .incoming
-            .get_mut(&id)
+            .as_mut()
+            .filter(|v| v.id == id)
             .ok_or(FetchError::UnknownTransfer(id))?;
         if ty.hint() != Some(TypeHint::UriList) {
             return Err(FetchError::TransferType);
         }
         let serial = AsyncRequestSerial::get();
         // OHOS may disclose URIs only when dropping; preserve the original request.
-        if incoming.files.0.is_empty() {
+        if !incoming.dropped && incoming.files.0.is_empty() {
             incoming.requests.push(serial);
         } else {
             self.pending.push((
@@ -176,7 +147,11 @@ impl DragDrop {
         id: DataTransferId,
         actions: &[DndAction],
     ) -> Result<(), UnknownTransfer> {
-        let incoming = self.incoming.get_mut(&id).ok_or(UnknownTransfer(id))?;
+        let incoming = self
+            .incoming
+            .as_mut()
+            .filter(|v| v.id == id)
+            .ok_or(UnknownTransfer(id))?;
         incoming.accepted = actions.iter().find_map(|action| match action {
             DndAction::Copy => Some(openharmony_ability::DragOperation::Copy),
             DndAction::Move => Some(openharmony_ability::DragOperation::Move),
@@ -231,13 +206,6 @@ pub(crate) fn set_pointer(window: WindowId, pointer: Option<i32>) {
         pointer.filter(|id| (0..=9).contains(id)).unwrap_or(0),
     ));
 }
-pub(crate) fn parse_uris(text: &str) -> Vec<String> {
-    text.lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_owned)
-        .collect()
-}
-
 /// Start a native file drag outside the input callback. Completion reports the
 /// native result and selected operation; failed/cancelled drops never become success.
 pub fn start_file_drag(
