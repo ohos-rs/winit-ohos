@@ -7,7 +7,7 @@
 //!
 #![cfg(target_env = "ohos")]
 
-mod control_flow;
+mod clipboard;
 mod cursor;
 pub mod drag_drop;
 mod event_loop;
@@ -20,14 +20,19 @@ mod ime_text;
 mod keycodes;
 mod main_wake;
 mod monitor;
+mod mouse;
+mod placement;
 pub mod plugins;
 mod resize_settle;
 mod safe_area;
 pub mod task;
 mod timer;
+mod transfer;
 mod window_lifecycle;
 mod window_status;
 
+use std::{future::Future, pin::Pin};
+use winit_core::error::OsError;
 use winit_core::event_loop::{
     ActiveEventLoop as CoreActiveEventLoop, EventLoopProvider as CoreEventLoopProvider,
 };
@@ -57,6 +62,53 @@ impl EventLoopExtOpenHarmony for dyn CoreEventLoopProvider + '_ {
 
 /// Additional methods on [`ActiveEventLoop`] that are specific to OpenHarmony.
 pub trait ActiveEventLoopExtOpenHarmony {
+    /// Requests one OHOS runtime permission for an explicit user action.
+    ///
+    /// Pass the full permission name, such as `ohos.permission.READ_PASTEBOARD`.
+    /// The host must register `PermissionPlugin`, declare the permission in
+    /// `module.json5` and satisfy any signing requirements.
+    ///
+    /// Returns `Ok(true)` on grant, `Ok(false)` when access was not granted,
+    /// and an error for an invalid request or a bridge failure.
+    /// The future owns the request and may run on [`task::spawn`]. This method
+    /// neither caches the grant nor accesses the protected resource.
+    fn request_permission(
+        &self,
+        permission: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, OsError>> + Send>> {
+        use plugins::permission::PermissionExt;
+        let request = self.openharmony_app().request_permission(permission);
+        Box::pin(async move {
+            let results = request
+                .await
+                .map_err(|error| OsError::new(line!(), file!(), error.reason.clone()))?;
+            let [result] = results.as_slice() else {
+                return Err(OsError::new(
+                    line!(),
+                    file!(),
+                    "Expected one OHOS permission result",
+                ));
+            };
+            let name = &result.permission;
+            match result.code {
+                0 => Ok(true),
+                -1 => Ok(false),
+                2 => Err(OsError::new(
+                    line!(),
+                    file!(),
+                    format!(
+                        "Invalid request for {name}. Check the permission name, module.json5 and signing requirements"
+                    ),
+                )),
+                code => Err(OsError::new(
+                    line!(),
+                    file!(),
+                    format!("Unexpected OHOS permission result {code} for {name}"),
+                )),
+            }
+        })
+    }
+
     /// Get the [`OpenHarmonyApp`] which was used to create this event loop.
     fn openharmony_app(&self) -> &OpenHarmonyApp;
 }

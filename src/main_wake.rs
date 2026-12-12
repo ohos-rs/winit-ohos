@@ -1,12 +1,12 @@
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    OnceLock,
 };
 
 #[derive(Default)]
 pub(crate) struct MainWake {
     requested: AtomicBool,
-    waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    waker: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl std::fmt::Debug for MainWake {
@@ -17,15 +17,14 @@ impl std::fmt::Debug for MainWake {
 
 impl MainWake {
     pub(crate) fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
-        *self.waker.lock().unwrap() = Some(Arc::new(waker));
+        assert!(self.waker.set(Box::new(waker)).is_ok());
     }
 
     pub(crate) fn notify(&self) {
         if self.requested.swap(true, Ordering::AcqRel) {
             return;
         }
-        let waker = self.waker.lock().unwrap().clone();
-        if let Some(waker) = waker {
+        if let Some(waker) = self.waker.get() {
             waker();
         } else {
             self.requested.store(false, Ordering::Release);

@@ -37,11 +37,34 @@ pub(crate) fn main_wake(app: &OpenHarmonyApp) -> Arc<MainWake> {
     static WAKE: OnceLock<Arc<MainWake>> = OnceLock::new();
     WAKE.get_or_init(|| {
         let wake = Arc::new(MainWake::default());
-        let app = app.clone();
-        wake.set_waker(move || app.create_waker().wake());
+        let waker = app.create_waker();
+        wake.set_waker(move || waker.wake());
         wake
     })
     .clone()
+}
+
+/// QoS is a property of the Ability UI thread, shared by all its windows.
+/// Only the event loop may change it, never a worker dropping a window.
+#[derive(Default, Debug)]
+pub(crate) struct UiThreadQos {
+    boosted: bool,
+}
+
+impl UiThreadQos {
+    pub(crate) fn set(&mut self, active: bool) {
+        if self.boosted == active {
+            return;
+        }
+        let result = if active {
+            set_thread_qos(QosLevel::UserInteractive)
+        } else {
+            reset_thread_qos()
+        };
+        if result.is_ok() {
+            self.boosted = active;
+        }
+    }
 }
 
 pub(crate) struct FrameScheduler {
@@ -53,8 +76,6 @@ pub(crate) struct FrameScheduler {
     synced_delivery: AtomicU8,
     /// Currently hinted expected frame rate (`0` = idle/default).
     hinted_rate: AtomicU32,
-    /// Whether the main UI thread is currently elevated to `QosLevel::UserInteractive`.
-    qos_boosted: AtomicBool,
     /// Whether the attached native surface has enough buffer-queue headroom for 1-frame pacing.
     pacing_supported: AtomicBool,
     /// Whether a non-zero desired presentation timestamp has been applied during the current burst.
@@ -89,7 +110,6 @@ impl FrameScheduler {
             wake,
             synced_delivery: AtomicU8::new(DELIVERY_UNSYNCED),
             hinted_rate: AtomicU32::new(0),
-            qos_boosted: AtomicBool::new(false),
             pacing_supported: AtomicBool::new(false),
             pacing_active: AtomicBool::new(false),
             last_redraw: Mutex::new(None),
@@ -121,15 +141,15 @@ impl FrameScheduler {
             Ordering::Relaxed,
         );
 
-        if let Some(surface_id) = surface_id {
-            let name = format!("winit-ohos-{}", self.window_id);
-            if let Some(associated) = Vsync::try_new_for_associated_window(surface_id, &name) {
-                *self.vsync.lock().unwrap() = Some(associated);
-                self.hinted_rate.store(0, Ordering::Relaxed);
-                self.pacing_active.store(false, Ordering::Relaxed);
-                self.state.reset_pending();
-            }
-        }
+        // A failed association must never leave the old surface as our source.
+        let name = format!("winit-ohos-{}", self.window_id);
+        let next = surface_id
+            .and_then(|id| Vsync::try_new_for_associated_window(id, &name))
+            .or_else(|| Vsync::try_new(name));
+        let mut vsync = self.vsync.lock().unwrap();
+        self.state.reset_pending();
+        self.hinted_rate.store(0, Ordering::Relaxed);
+        *vsync = next;
     }
 
     /// Releases the retained `OHNativeWindow` reference on surface destruction.
@@ -137,6 +157,37 @@ impl FrameScheduler {
         self.clear_boost(|| 60);
         self.pacing_supported.store(false, Ordering::Relaxed);
         *self.native_window.lock().unwrap() = None;
+        let mut vsync = self.vsync.lock().unwrap();
+        self.state.set_active(false);
+        self.state.reset_pending();
+        *vsync = None;
+    }
+
+    /// Borrowers of a raw handle can outlive a surface generation. Pin each
+    /// exposed object once, under the same lock that protects detach.
+    pub(crate) fn retain_handle(
+        &self,
+        ptr: NonNull<c_void>,
+        retained: &mut Vec<NativeWindow>,
+    ) -> bool {
+        let current = self.native_window.lock().unwrap();
+        if !current
+            .as_ref()
+            .is_some_and(|w| w.raw().cast::<c_void>() == ptr.as_ptr())
+        {
+            return false;
+        }
+        if !retained
+            .iter()
+            .any(|w| w.raw().cast::<c_void>() == ptr.as_ptr())
+        {
+            // SAFETY: current holds a native reference until this guard is released.
+            let Ok(window) = (unsafe { NativeWindow::retain_from_ptr(ptr) }) else {
+                return false;
+            };
+            retained.push(window);
+        }
+        true
     }
 
     pub(crate) fn healthy(&self) -> bool {
@@ -159,14 +210,11 @@ impl FrameScheduler {
         self.state.defer_pending(now, UNSPENT_TICK_MAX_AGE);
     }
 
-    /// Prepares the frame before invoking `RedrawRequested`: elevates UI-thread QoS, hints peak
+    /// Prepares the frame before invoking `RedrawRequested`: hints peak
     /// LTPO refresh rate, applies a 1-frame RenderService presentation cushion when supported,
     /// and pre-arms the next VSync tick.
     pub(crate) fn begin_redraw(&self, vsync_timestamp_ns: i64, target_hz: impl FnOnce() -> u32) {
         *self.last_redraw.lock().unwrap() = Some(Instant::now());
-        if !self.qos_boosted.swap(true, Ordering::Relaxed) {
-            let _ = set_thread_qos(QosLevel::UserInteractive);
-        }
         if self.hinted_rate.load(Ordering::Relaxed) == 0 {
             // On LTPO displays (1–120 Hz), `DisplayManager` reports the *current* idle refresh
             // rate (often 60 Hz) rather than the panel's peak capability. Request at least 120 Hz
@@ -179,9 +227,7 @@ impl FrameScheduler {
                 1_000_000_000 / self.hinted_rate.load(Ordering::Relaxed).max(60) as i64;
             let actual_period_ns = self.vsync.lock().unwrap().as_ref().map_or(0, Vsync::period);
             let period_ns = if actual_period_ns > 0 {
-                actual_period_ns
-                    .min(hinted_period_ns)
-                    .clamp(4_000_000, 20_000_000)
+                actual_period_ns.clamp(4_000_000, 20_000_000)
             } else {
                 hinted_period_ns
             };
@@ -213,12 +259,6 @@ impl FrameScheduler {
         now: Instant,
         max_hz: impl FnOnce() -> u32,
     ) -> Option<Instant> {
-        if self.hinted_rate.load(Ordering::Relaxed) == 0
-            && !self.qos_boosted.load(Ordering::Relaxed)
-            && !self.pacing_active.load(Ordering::Relaxed)
-        {
-            return None;
-        }
         if let Some(last) = *self.last_redraw.lock().unwrap() {
             let deadline = last + BOOST_COOLDOWN;
             if now < deadline {
@@ -239,9 +279,6 @@ impl FrameScheduler {
         if self.hinted_rate.load(Ordering::Relaxed) != 0 {
             self.set_rate_hint(0, max_hz().max(120));
         }
-        if self.qos_boosted.swap(false, Ordering::Relaxed) {
-            let _ = reset_thread_qos();
-        }
     }
 
     fn set_rate_hint(&self, expected: u32, max_hz: u32) {
@@ -249,7 +286,7 @@ impl FrameScheduler {
         let Some(vsync) = guard.as_ref() else {
             return;
         };
-        if self.hinted_rate.swap(expected, Ordering::Relaxed) == expected {
+        if self.hinted_rate.load(Ordering::Relaxed) == expected {
             return;
         }
         let max_i32 = max_hz.clamp(60, 240) as i32;
@@ -259,11 +296,24 @@ impl FrameScheduler {
         } else {
             0
         };
-        let _ = vsync.set_expected_frame_rate_range(OH_NativeVSync_ExpectedRateRange {
+        let result = vsync.set_expected_frame_rate_range(OH_NativeVSync_ExpectedRateRange {
             min: min_i32,
             max: max_i32,
             expected: expected_i32,
         });
+        if result == 0 {
+            self.hinted_rate.store(expected, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn request_redraw(&self) {
+        if self.healthy() {
+            self.request_frame();
+        } else {
+            // Delivery changes must be made on the UI thread, including when
+            // the first request after an idle interval comes from a worker.
+            self.wake.notify();
+        }
     }
 
     pub(crate) fn request_frame(&self) {
@@ -294,8 +344,8 @@ impl FrameScheduler {
             .store(DELIVERY_UNSYNCED, Ordering::Release);
     }
 
-    pub(crate) fn sync_delivery(&self, app: &OpenHarmonyApp, id: i64) {
-        let (delivery, tag) = if self.healthy() {
+    pub(crate) fn sync_delivery(&self, app: &OpenHarmonyApp, id: i64, needed: bool) {
+        let (delivery, tag) = if !needed || self.healthy() {
             (FrameInputDelivery::OnDemand, DELIVERY_ON_DEMAND)
         } else {
             (FrameInputDelivery::Continuous, DELIVERY_CONTINUOUS)

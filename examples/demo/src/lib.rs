@@ -27,6 +27,7 @@ mod app {
     use super::egl::{EglRenderer, RenderSnapshot};
 
     const TOTAL_STAGES: u32 = 6;
+    const SUB_SIZE: PhysicalSize<u32> = PhysicalSize::new(420, 320);
 
     #[derive(Debug)]
     enum ProbePhase {
@@ -47,7 +48,6 @@ mod app {
         },
         SubWindowClosing {
             rendered_frames: u32,
-            destroyed_event: bool,
             deadline: Instant,
         },
         Done,
@@ -65,7 +65,9 @@ mod app {
         idle_proxy_ok: bool,
         wait_until_ok: bool,
         ime_ok: bool,
-        sub_window_attempted: bool,
+        sub_window_ok: bool,
+        sub_attributes_ok: bool,
+        early_window_events: u32,
     }
 
     impl ProbeResults {
@@ -80,7 +82,10 @@ mod app {
                 && self.idle_proxy_ok
                 && self.wait_until_ok
                 && self.ime_ok
-                && self.sub_window_attempted
+                && self.real_window_id_logged
+                && self.sub_attributes_ok
+                && self.sub_window_ok
+                && self.early_window_events == 0
         }
     }
 
@@ -132,7 +137,9 @@ mod app {
                     idle_proxy_ok: false,
                     wait_until_ok: false,
                     ime_ok: false,
-                    sub_window_attempted: false,
+                    sub_window_ok: false,
+                    sub_attributes_ok: false,
+                    early_window_events: 0,
                 },
                 stage_progress: 1,
                 probes_passed: None,
@@ -167,7 +174,7 @@ mod app {
         fn log_summary(&self, pass: bool) {
             let summary = if pass { "PASS" } else { "FAIL" };
             log::info!(
-                "WINIT_OHOS_PROBE summary={summary} provider={} window={} popup_rejected={} dialog_rejected={} custom_cursor={} monitors={} vsync={} idle_proxy={} wait_until={} ime={} sub_window_attempted={} real_window_id_resolved={}",
+                "WINIT_OHOS_PROBE summary={summary} provider={} window={} popup_rejected={} dialog_rejected={} custom_cursor={} monitors={} vsync={} idle_proxy={} wait_until={} ime={} sub_window_ok={} sub_attributes_ok={} early_window_events={} real_window_id_resolved={}",
                 self.results.provider_ok,
                 self.results.window_ok,
                 self.results.popup_rejected,
@@ -178,7 +185,9 @@ mod app {
                 self.results.idle_proxy_ok,
                 self.results.wait_until_ok,
                 self.results.ime_ok,
-                self.results.sub_window_attempted,
+                self.results.sub_window_ok,
+                self.results.sub_attributes_ok,
+                self.results.early_window_events,
                 self.results.real_window_id_logged,
             );
         }
@@ -245,11 +254,18 @@ mod app {
 
             let sub_attrs = WindowAttributes::default()
                 .with_title("winit-ohos sub")
-                .with_surface_size(PhysicalSize::new(420, 320));
-            self.results.sub_window_attempted = true;
+                .with_surface_size(SUB_SIZE)
+                .with_surface_resize_increments(PhysicalSize::new(16, 16))
+                .with_visible(false);
             match event_loop.create_window(sub_attrs) {
                 Ok(sub) => {
                     let sub_id = sub.id();
+                    // Both calls must work before the first XComponent surface exists.
+                    let hidden = sub.is_visible() == Some(false);
+                    sub.set_resizable(false);
+                    sub.set_visible(true);
+                    self.results.sub_attributes_ok = hidden;
+                    log::info!("WINIT_OHOS_PROBE stage=early_attributes hidden={hidden} resizable={} increments={:?}", sub.is_resizable(), sub.surface_resize_increments());
                     log::info!(
                         "WINIT_OHOS_PROBE stage=sub_window_created sub_id={sub_id:?} real_window_id={:?}",
                         sub.real_window_id()
@@ -283,7 +299,6 @@ mod app {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
             self.phase = ProbePhase::SubWindowClosing {
                 rendered_frames,
-                destroyed_event: false,
                 deadline,
             };
         }
@@ -411,6 +426,11 @@ mod app {
                     };
                 }
             } else if let ProbePhase::SubWindowRender { frames, .. } = &mut self.phase {
+                // WM applies the content-size correction asynchronously. Require
+                // ten actual frames at the requested size within the same deadline.
+                if size != SUB_SIZE {
+                    return;
+                }
                 *frames += 1;
                 if *frames < 10 {
                     if let Some(sub) = &self.sub_window {
@@ -418,6 +438,13 @@ mod app {
                     }
                 } else {
                     let count = *frames;
+                    let increments = window.surface_resize_increments();
+                    let resizable = window.is_resizable();
+                    let visible = window.is_visible();
+                    self.results.sub_attributes_ok &= !resizable
+                        && visible == Some(true)
+                        && increments == Some(PhysicalSize::new(16, 16));
+                    log::info!("WINIT_OHOS_PROBE stage=late_attributes size={size:?} resizable={resizable} visible={visible:?} increments={increments:?}");
                     self.begin_close_sub_window(event_loop, count);
                 }
             }
@@ -443,11 +470,10 @@ mod app {
                     }
                     ProbePhase::SubWindowClosing {
                         rendered_frames,
-                        destroyed_event,
                         deadline,
                     } if Instant::now() >= deadline => {
                         log::info!(
-                            "WINIT_OHOS_PROBE stage=sub_window rendered_frames={rendered_frames} destroyed_event={destroyed_event}"
+                            "WINIT_OHOS_PROBE stage=sub_window rendered_frames={rendered_frames} destroyed_event=false"
                         );
                         self.finish_all_probes(event_loop);
                     }
@@ -471,7 +497,7 @@ mod app {
             } = self.phase
             {
                 let idle_ms = started.elapsed().as_millis();
-                self.results.idle_proxy_ok = true;
+                self.results.idle_proxy_ok = idle_redraws == 0;
                 self.stage_progress = 4;
                 log::info!(
                     "WINIT_OHOS_PROBE stage=idle_and_proxy idle_ms={idle_ms} idle_redraws={idle_redraws} proxy_woke=true"
@@ -596,6 +622,9 @@ mod app {
             window_id: WindowId,
             event: WindowEvent,
         ) {
+            if self.root_window.is_none() {
+                self.results.early_window_events += 1;
+            }
             match event {
                 WindowEvent::RedrawRequested => {
                     self.render_window(window_id, event_loop);
@@ -622,6 +651,7 @@ mod app {
                             log::info!(
                                 "WINIT_OHOS_PROBE stage=sub_window rendered_frames={rendered_frames} destroyed_event=true"
                             );
+                            self.results.sub_window_ok = rendered_frames == 10;
                             self.finish_all_probes(event_loop);
                         }
                     }

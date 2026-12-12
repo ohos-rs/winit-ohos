@@ -667,6 +667,7 @@ pub fn resolve_key_text(
     }
     match logical_key {
         Key::Character(text) => Some(text.clone()),
+        Key::Named(NamedKey::Enter) => Some("\r".into()),
         _ => None,
     }
 }
