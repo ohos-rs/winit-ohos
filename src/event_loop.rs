@@ -45,10 +45,10 @@ use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle};
 use winit_core::window::{
     self, CursorGrabMode, ImeCapabilities, ImePurpose, ImeRequest, ImeRequestError,
     ResizeDirection, Theme, Window as CoreWindow, WindowAttributes, WindowButtons, WindowId,
-    WindowLevel, WindowType,
+    WindowLevel, WindowPositioner, WindowType,
 };
 
-use crate::keycodes;
+use crate::{keycodes, placement};
 
 const GLOBAL_WINDOW: WindowId = WindowId::from_raw(0);
 static EVENT_LOOP_CREATED: AtomicBool = AtomicBool::new(false);
@@ -124,7 +124,17 @@ struct WindowDrag {
 }
 
 #[derive(Debug)]
+struct Popup {
+    offset: PhysicalPosition<i32>,
+    active: bool,
+}
+
+#[derive(Debug)]
 struct WindowState {
+    popup: Option<Popup>,
+    // WindowStage can only parent native sub-windows to its main window.
+    parent: Option<std::sync::Weak<SharedWindowState>>,
+    positioner: WindowPositioner,
     lifecycle: crate::window_lifecycle::WindowLifecycle,
     close_requested: bool,
     clipboard_events: Vec<event::WindowEvent>,
@@ -180,6 +190,9 @@ impl SharedWindowState {
             frame: crate::frame::FrameScheduler::new(id, crate::frame::main_wake(app)),
             geometry: Default::default(),
             inner: Mutex::new(WindowState {
+                parent: None,
+                popup: None,
+                positioner: WindowPositioner::default(),
                 lifecycle: Default::default(),
                 close_requested: false,
                 clipboard_events: Vec::new(),
@@ -344,7 +357,7 @@ impl SharedWindowState {
     ) {
         {
             let state = self.lock();
-            if state.dragging.is_none() || !state.presentable() || !self.geometry.submit(target) {
+            if !state.presentable() || !self.geometry.submit(target) {
                 return;
             }
         }
@@ -386,7 +399,7 @@ impl SharedWindowState {
                 }
                 .await;
                 if let Err(error) = result {
-                    warn!("OHOS drag geometry: {error}");
+                    warn!("OHOS window geometry: {error}");
                 }
             }
         });
@@ -405,6 +418,18 @@ impl SharedWindowState {
 }
 
 impl WindowState {
+    fn content_origin(&self) -> PhysicalPosition<i32> {
+        placement::absolute(self.position, self.surface_position)
+    }
+
+    fn parent_origin(&self) -> PhysicalPosition<i32> {
+        self.parent
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|root| root.lock().content_origin())
+            .unwrap_or_default()
+    }
+
     fn invalidate_cursor(&mut self) {
         self.cursor = None;
         self.cursor_pending = false;
@@ -757,7 +782,18 @@ impl EventLoop {
     ) {
         match event {
             ArkUiInputEvent::FocusChanged(focused) => {
-                self.update_focus(*focused, app);
+                // An XComponent can gain node focus on touch even when the OS
+                // keeps keyboard focus on a non-activating popup's parent.
+                let inactive = self
+                    .window_target
+                    .shared
+                    .lock()
+                    .popup
+                    .as_ref()
+                    .is_some_and(|p| !p.active);
+                if !inactive {
+                    self.update_focus(*focused, app);
+                }
             }
             // Pointer metadata is consumed before opening an event-loop turn.
             ArkUiInputEvent::Pointer(_) => (),
@@ -1820,7 +1856,11 @@ impl EventLoop {
                     let restored = state.minimized && !status.minimized;
                     state.minimized = status.minimized;
                     state.maximized = status.maximized;
-                    state.fullscreen = status.fullscreen.then_some(Fullscreen::Borderless(None));
+                    if status.fullscreen {
+                        state.fullscreen.get_or_insert(Fullscreen::Borderless(None));
+                    } else {
+                        state.fullscreen = None;
+                    }
                     shared.sync_active(&state);
                     (old_occluded != state.occluded(), state.occluded(), restored)
                 };
@@ -2021,6 +2061,32 @@ impl EventLoop {
         }
     }
 
+    fn reposition_popups(&self) {
+        let root = &self.window_target.shared;
+        let origin = root.lock().content_origin();
+        for (id, child) in self.registered_windows() {
+            let state = child.lock();
+            let Some(popup) = &state.popup else { continue };
+            if !state
+                .parent
+                .as_ref()
+                .is_some_and(|p| p.ptr_eq(&Arc::downgrade(root)))
+            {
+                continue;
+            }
+            let position = placement::absolute(origin, popup.offset);
+            drop(state);
+            child.submit_geometry(
+                &self.openharmony_app,
+                id,
+                GeometryTarget {
+                    position,
+                    size: None,
+                },
+            );
+        }
+    }
+
     fn handle_main_event(&mut self, event: MainEvent<'_>, app: &mut dyn ApplicationHandler) {
         match event {
             MainEvent::SurfaceCreate => self.surface_created(app),
@@ -2038,19 +2104,25 @@ impl EventLoop {
                     let resized = state.outer_size != outer_size;
                     state.position = position;
                     state.outer_size = outer_size;
-                    if moved {
-                        state.display_id = None;
-                    }
                     if resized {
                         state.resize_settle.extend(Instant::now());
                     }
                     (moved, resized)
                 };
                 if moved && self.window_target.owns(self.current_window) {
+                    if crate::monitor::has_multiple() {
+                        let shared = &self.window_target.shared;
+                        let previous = shared.lock().display_id;
+                        self.update_display(self.current_window, shared, previous, app);
+                    }
+                    if self.current_window == GLOBAL_WINDOW {
+                        self.reposition_popups();
+                    }
+                    let origin = self.window_target.shared.lock().parent_origin();
                     app.window_event(
                         &self.window_target,
                         self.current_window,
-                        event::WindowEvent::Moved(position),
+                        event::WindowEvent::Moved(placement::relative(origin, position)),
                     );
                 }
                 if resized {
@@ -2253,7 +2325,7 @@ impl EventLoop {
         state.surface_position = PhysicalPosition::new(content_rect.left, content_rect.top);
         state.outer_size = nonzero_size_or(outer_size, surface_size);
         state.position = PhysicalPosition::new(window_rect.left, window_rect.top);
-        state.scale_factor = scale_factor(&self.openharmony_app);
+        state.scale_factor = display_scale(&self.openharmony_app, state.display_id);
         state.theme = theme(self.openharmony_app.config().color_mode);
         let requested = state.pending_surface_size.take();
         drop(state);
@@ -2502,51 +2574,57 @@ impl EventLoop {
         self.window_target.shared.request_redraw();
     }
 
+    fn update_display(
+        &self,
+        id: WindowId,
+        shared: &SharedWindowState,
+        fallback: Option<u64>,
+        app: &mut dyn ApplicationHandler,
+    ) {
+        let real_id = shared.lock().real_window_id;
+        let display = real_id.and_then(window_display).or(fallback);
+        let scale_factor = display_scale(&self.openharmony_app, display);
+        let current_size = {
+            let mut state = shared.lock();
+            state.display_id = display;
+            if (scale_factor - state.scale_factor).abs() <= f64::EPSILON {
+                return;
+            }
+            state.scale_factor = scale_factor;
+            state.surface_size
+        };
+        if !self.window_target.owns(id) {
+            return;
+        }
+        let requested_size = Arc::new(Mutex::new(current_size));
+        app.window_event(
+            &self.window_target,
+            id,
+            event::WindowEvent::ScaleFactorChanged {
+                surface_size_writer: SurfaceSizeWriter::new(Arc::downgrade(&requested_size)),
+                scale_factor,
+            },
+        );
+        let requested = *requested_size.lock().unwrap();
+        if requested != current_size && self.window_target.owns(id) {
+            shared.request_size(&self.openharmony_app, id, requested);
+        }
+        shared.request_redraw();
+    }
+
     fn update_configuration(
         &self,
         configuration: &Configuration,
         app: &mut dyn ApplicationHandler,
     ) {
         crate::monitor::invalidate();
-        let scale_factor = scale_factor(&self.openharmony_app);
         let theme = theme(configuration.color_mode);
         let config_display_id = u64::try_from(configuration.display_id).ok();
         for (id, shared) in self.registered_windows() {
-            let (old_scale, old_theme, current_size) = {
-                let mut state = shared.lock();
-                let old = (state.scale_factor, state.theme, state.surface_size);
-                state.scale_factor = scale_factor;
-                state.theme = theme;
-                state.display_id = state
-                    .real_window_id
-                    .and_then(|wid| {
-                        ohos_window_manager_binding::Window::from_id(wid)
-                            .properties()
-                            .ok()
-                    })
-                    .map(|p| u64::from(p.display_id))
-                    .or(config_display_id);
-                old
-            };
+            let old_theme = std::mem::replace(&mut shared.lock().theme, theme);
+            self.update_display(id, &shared, config_display_id, app);
             if !self.window_target.owns(id) {
                 continue;
-            }
-            if (scale_factor - old_scale).abs() > f64::EPSILON {
-                let requested_size = Arc::new(Mutex::new(current_size));
-                app.window_event(
-                    &self.window_target,
-                    id,
-                    event::WindowEvent::ScaleFactorChanged {
-                        surface_size_writer: SurfaceSizeWriter::new(Arc::downgrade(
-                            &requested_size,
-                        )),
-                        scale_factor,
-                    },
-                );
-                let requested = *requested_size.lock().unwrap();
-                if requested != current_size && self.window_target.owns(id) {
-                    shared.request_size(&self.openharmony_app, id, requested);
-                }
             }
             if theme != old_theme {
                 if let Some(theme) = theme {
@@ -2930,6 +3008,7 @@ impl fmt::Debug for Window {
 }
 
 pub struct Window {
+    window_type: WindowType,
     app: OpenHarmonyApp,
     // WindowHandle borrows this Window, while the renderer may detach sooner.
     borrowed_windows: Mutex<Vec<ohos_native_window_binding::NativeWindow>>,
@@ -2941,37 +3020,116 @@ pub struct Window {
 impl Window {
     pub(crate) fn new(
         el: &ActiveEventLoop,
-        attrs: window::WindowAttributes,
+        mut attrs: window::WindowAttributes,
     ) -> Result<Self, CreateWindowError> {
+        let parent = match attrs.parent_window() {
+            Some(rwh_06::RawWindowHandle::OhosNdk(handle))
+                if el.owns(GLOBAL_WINDOW)
+                    && el
+                        .app
+                        .native_window_for(0)
+                        .is_some_and(|root| root.raw() == handle.native_window.as_ptr()) =>
+            {
+                el.windows.lock().unwrap().get(&GLOBAL_WINDOW).cloned()
+            }
+            Some(_) => {
+                return Err(CreateWindowError::InvalidAttribute(
+                    winit_core::error::InvalidInput::new(
+                        "Expected the current OHOS main window as parent",
+                    ),
+                ))
+            }
+            None => None,
+        };
         match attrs.window_type {
             WindowType::Window => (),
-            WindowType::Popup => return Err(CreateWindowError::PopupNotSupported),
-            WindowType::Dialog => return Err(CreateWindowError::DialogNotSupported),
-            _ => panic!("Unknown WindowType"),
+            WindowType::Popup if parent.is_none() => {
+                return Err(CreateWindowError::PopupNotSupported)
+            }
+            WindowType::Dialog if parent.is_none() => {
+                return Err(CreateWindowError::DialogNotSupported)
+            }
+            WindowType::Popup => {
+                attrs.decorations = false;
+                attrs.resizable = false;
+            }
+            WindowType::Dialog => (),
+            _ => {
+                return Err(CreateWindowError::InvalidAttribute(
+                    winit_core::error::InvalidInput::new("Unknown window type"),
+                ))
+            }
         }
 
-        let root = !el.root_claimed.swap(true, Ordering::AcqRel);
+        let root = parent.is_none() && !el.root_claimed.swap(true, Ordering::AcqRel);
+        let origin = parent
+            .as_ref()
+            .map(|p| p.lock().content_origin())
+            .unwrap_or_default();
+        let target_display = match &attrs.fullscreen {
+            Some(Fullscreen::Borderless(Some(monitor))) if !root && parent.is_none() => {
+                Some(monitor.native_id())
+            }
+            _ => None,
+        };
+        let display_id = target_display
+            .or_else(|| parent.as_ref().and_then(|p| p.lock().display_id))
+            .or_else(|| u64::try_from(el.app.config().display_id).ok());
+        let monitor = crate::monitor::current(display_id);
+        let scale = monitor
+            .as_ref()
+            .map(|m| m.scale_factor())
+            .unwrap_or_else(|| scale_factor(&el.app));
+        let mut size = attrs
+            .surface_size
+            .map(|s| s.to_physical::<u32>(scale))
+            .unwrap_or_else(|| {
+                if root {
+                    el.windows.lock().unwrap()[&GLOBAL_WINDOW]
+                        .lock()
+                        .surface_size
+                } else {
+                    PhysicalSize::new(800, 600)
+                }
+            });
+        if let Some(rules) = &attrs.positioner {
+            let display = monitor
+                .and_then(|m| m.current_video_mode())
+                .map(|m| m.size());
+            let (pos, constrained) = placement::place(rules, scale, size, origin, display);
+            attrs.position = Some(pos.into());
+            if constrained != size {
+                size = constrained;
+                attrs.surface_size = Some(size.into());
+            }
+        }
+
         let id = if root {
             GLOBAL_WINDOW
         } else {
-            let size = attrs
-                .surface_size
-                .unwrap_or(Size::Physical(PhysicalSize::new(800, 600)))
-                .to_physical::<u32>(scale_factor(&el.app));
-            let position = attrs
+            let offset = attrs
                 .position
-                .unwrap_or(Position::Physical(PhysicalPosition::new(100, 100)))
-                .to_physical::<i32>(scale_factor(&el.app));
+                .map(|p| p.to_physical(scale))
+                .unwrap_or_else(|| {
+                    if parent.is_some() {
+                        PhysicalPosition::default()
+                    } else {
+                        PhysicalPosition::new(100, 100)
+                    }
+                });
+            let position = placement::absolute(origin, offset);
             let id = openharmony_ability::window::create_os_window(
                 openharmony_ability::window::WindowCreateParams {
                     name: attrs.title.clone(),
                     native_module_name: el.app.module_name(),
-                    width: size.width as i32,
-                    height: size.height as i32,
+                    display_id: target_display.and_then(|id| i64::try_from(id).ok()),
+                    width: i32::try_from(size.width).unwrap_or(i32::MAX),
+                    height: i32::try_from(size.height).unwrap_or(i32::MAX),
                     x: position.x,
                     y: position.y,
                     show: attrs.visible && !attrs.content_protected,
                     focus: attrs.active,
+                    modal: attrs.window_type == WindowType::Dialog && attrs.modal,
                     decorations: attrs.decorations,
                     transparent: attrs.transparent,
                     ..Default::default()
@@ -3027,11 +3185,17 @@ impl Window {
                 id.into_raw() as i64,
                 el.visible.get(),
             ));
-            shared.lock().scale_factor = scale_factor(&el.app);
+            {
+                let mut state = shared.lock();
+                state.parent = parent.as_ref().map(Arc::downgrade);
+                state.display_id = display_id;
+                state.scale_factor = scale;
+            }
             el.windows.lock().unwrap().insert(id, shared.clone());
             shared
         };
         let window = Self {
+            window_type: attrs.window_type,
             app: el.app.clone(),
             shared,
             id,
@@ -3062,6 +3226,16 @@ impl Window {
         let window = self;
         {
             let mut state = self.shared.lock();
+            if attrs.window_type == WindowType::Popup {
+                state.popup = Some(Popup {
+                    offset: attrs
+                        .position
+                        .map(|p| p.to_physical(state.scale_factor))
+                        .unwrap_or_default(),
+                    active: attrs.active,
+                });
+            }
+            state.positioner = attrs.positioner.unwrap_or_default();
             state.shown = attrs.visible;
             state.resizable = attrs.resizable;
             state.enabled_buttons = attrs.enabled_buttons;
@@ -3089,6 +3263,11 @@ impl Window {
         // This bridge operation awaits WindowManager registration. The following
         // title, limits and button operations require an already registered ID.
         window.set_decorations(attrs.decorations);
+        if attrs.window_type == WindowType::Popup && !attrs.active {
+            window.command("non-activating popup", |client, _, id| async move {
+                client.set_window_focusable(id, false).await
+            });
+        }
         window.set_title(&attrs.title);
         window.apply_buttons();
         window.apply_limits();
@@ -3125,19 +3304,15 @@ impl Window {
         if let Some(size) = attrs.surface_size {
             let _ = window.request_surface_size(size);
         }
-        if let Some(position) = attrs.position {
-            window.set_outer_position(position);
+        if self.id == GLOBAL_WINDOW {
+            if let Some(position) = attrs.position {
+                window.set_outer_position(position);
+            }
         }
         window.command("resolve window id", |client, state, id| async move {
             let id = client.get_real_window_id(id).await?;
             let real_id = i32::try_from(id).ok();
-            let display_id = real_id
-                .and_then(|wid| {
-                    ohos_window_manager_binding::Window::from_id(wid)
-                        .properties()
-                        .ok()
-                })
-                .map(|p| u64::from(p.display_id));
+            let display_id = real_id.and_then(window_display);
             let mut locked = state.lock();
             locked.real_window_id = real_id;
             if display_id.is_some() {
@@ -3400,7 +3575,32 @@ impl rwh_06::HasWindowHandle for Window {
 
 impl CoreWindow for Window {
     fn window_type(&self) -> WindowType {
-        WindowType::Window
+        self.window_type
+    }
+
+    fn positioner(&self) -> WindowPositioner {
+        self.shared.lock().positioner
+    }
+
+    fn set_positioner(&self, positioner: WindowPositioner) {
+        let (scale, size, origin) = {
+            let mut state = self.shared.lock();
+            state.positioner = positioner;
+            (
+                state.scale_factor,
+                state.pending_surface_size.unwrap_or(state.surface_size),
+                state.parent_origin(),
+            )
+        };
+        let display = self
+            .current_monitor()
+            .and_then(|m| m.current_video_mode())
+            .map(|m| m.size());
+        let (position, constrained) = placement::place(&positioner, scale, size, origin, display);
+        if size != constrained {
+            self.shared.request_size(&self.app, self.id, constrained);
+        }
+        self.set_outer_position(position.into());
     }
 
     fn id(&self) -> WindowId {
@@ -3416,24 +3616,7 @@ impl CoreWindow for Window {
     }
 
     fn current_monitor(&self) -> Option<CoreMonitorHandle> {
-        let id = {
-            let mut state = self.shared.lock();
-            if state.display_id.is_none() {
-                state.display_id = state
-                    .real_window_id
-                    .and_then(|id| {
-                        ohos_window_manager_binding::Window::from_id(id)
-                            .properties()
-                            .ok()
-                    })
-                    .map(|p| u64::from(p.display_id));
-            }
-            state.display_id
-        };
-        crate::monitor::all()
-            .into_iter()
-            .find(|monitor| Some(monitor.native_id()) == id)
-            .or_else(crate::monitor::primary)
+        crate::monitor::current(self.shared.lock().display_id)
     }
 
     fn scale_factor(&self) -> f64 {
@@ -3451,11 +3634,19 @@ impl CoreWindow for Window {
     }
 
     fn outer_position(&self) -> Result<PhysicalPosition<i32>, RequestError> {
-        Ok(self.shared.lock().position)
+        let state = self.shared.lock();
+        Ok(placement::relative(state.parent_origin(), state.position))
     }
 
     fn set_outer_position(&self, position: Position) {
-        let position = position.to_physical::<i32>(self.scale_factor());
+        let position = {
+            let mut state = self.shared.lock();
+            let offset = position.to_physical(state.scale_factor);
+            if let Some(popup) = &mut state.popup {
+                popup.offset = offset;
+            }
+            placement::absolute(state.parent_origin(), offset)
+        };
         self.command("move window", move |client, _, id| async move {
             client
                 .move_window_to(id, position.x.into(), position.y.into())
@@ -3604,7 +3795,20 @@ impl CoreWindow for Window {
     fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
         self.command("fullscreen", move |client, state, id| async move {
             client.set_fullscreen(id, fullscreen.is_some()).await?;
-            state.lock().fullscreen = fullscreen;
+            // The host can enter borderless fullscreen on the window's current
+            // display. It cannot switch video modes or migrate an existing window.
+            let mut locked = state.lock();
+            locked.fullscreen = fullscreen.map(|requested| {
+                let monitor = match requested {
+                    Fullscreen::Borderless(Some(m)) | Fullscreen::Exclusive(m, _)
+                        if Some(m.native_id()) == locked.display_id =>
+                    {
+                        Some(m)
+                    }
+                    _ => None,
+                };
+                Fullscreen::Borderless(monitor)
+            });
             Ok(())
         });
     }
@@ -3942,6 +4146,17 @@ impl CoreWindow for Window {
 
 fn physical_size(width: i32, height: i32) -> PhysicalSize<u32> {
     PhysicalSize::new(nonnegative_u32(width), nonnegative_u32(height))
+}
+
+fn window_display(id: i32) -> Option<u64> {
+    ohos_window_manager_binding::Window::from_id(id)
+        .properties()
+        .ok()
+        .map(|p| u64::from(p.display_id))
+}
+
+fn display_scale(app: &OpenHarmonyApp, display_id: Option<u64>) -> f64 {
+    crate::monitor::current(display_id).map_or_else(|| scale_factor(app), |m| m.scale_factor())
 }
 
 fn scale_factor(app: &OpenHarmonyApp) -> f64 {

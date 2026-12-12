@@ -22,6 +22,7 @@ extended-plugins = [
 
 [target.'cfg(target_env = "ohos")'.dependencies]
 winit-core = "=0.31.0-beta.5"
+winit-common = { version = "=0.31.0-beta.5", features = ["positioner"] }
 tracing = { version = "0.1.40", default-features = false, features = ["log"] }
 dpi = "0.1.2"
 rwh_06 = { package = "raw-window-handle", version = "0.6", features = ["std"] }
@@ -50,7 +51,7 @@ ohos-native-window-binding = { version = "0.3.5", features = ["api-13"] }
 ohos-qos-binding = "0.2.5"
 ohos-window-manager-binding = { version = "0.1.5", features = ["api-22"] }
 
-ohos-display-sys = { version = "0.1.4", features = ["api-14"] }
+ohos-display-binding = { version = "0.2.1", features = ["api-20"] }
 ohos-vsync-binding = { version = "0.3.2", default-features = false, features = [
   "api-20",
 ] }
@@ -66,3 +67,5 @@ openharmony-ability-plugin-accessibility = { version = "=1.0.0-beta.6", optional
 
 [target.'cfg(not(target_env = "ohos"))'.dev-dependencies]
 winit-core = "=0.31.0-beta.5"
+winit-common = { version = "=0.31.0-beta.5", features = ["positioner"] }
+dpi = "0.1.2"

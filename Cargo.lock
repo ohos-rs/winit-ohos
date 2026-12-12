@@ -1259,6 +1259,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
+name = "winit-common"
+version = "0.31.0-beta.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b41025a5bc0e9ccfbf5914007803522cd5a1d058c64861ef1837d31a406e61ed"
+dependencies = [
+ "dpi",
+ "tracing",
+ "winit-core",
+]
+
+[[package]]
 name = "winit-core"
 version = "0.31.0-beta.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1282,7 +1293,7 @@ dependencies = [
  "futures-channel",
  "futures-executor",
  "ohos-arkui-sys",
- "ohos-display-sys",
+ "ohos-display-binding",
  "ohos-fileshare-binding",
  "ohos-fileuri-binding",
  "ohos-native-window-binding",
@@ -1305,6 +1316,7 @@ dependencies = [
  "openharmony-ability-plugin-window",
  "raw-window-handle",
  "tracing",
+ "winit-common",
  "winit-core",
 ]
 

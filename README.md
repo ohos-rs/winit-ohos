@@ -85,6 +85,144 @@ The platform owns the event loop; `run_on_demand_ext` and `pump_events_ext` retu
 Recreate rendering surfaces when `can_create_surfaces` is called after surface recreation;
 the previous native window handle is no longer valid.
 
+## Window and input behavior
+
+- The Ability supplies the root window. Dropping its Rust owner ends delivery to
+  that owner. The next root owner starts with fresh window attributes.
+- Child creation is asynchronous. You can set attributes, show a hidden window,
+  or drop it before its first surface. The latest requested content size is
+  applied once the decoration dimensions are known. Use `SurfaceResized` to
+  observe the resulting size.
+- A child title-bar close button sends `CloseRequested`. Keep the window to
+  cancel, or drop it to close. A confirmed system closure sends `Destroyed`.
+- Stop rendering on `destroy_surfaces`. A child surface can be replaced while
+  its window stays open. Re-query each live window handle on `can_create_surfaces`.
+  The host can report a handle as unavailable until that surface is ready.
+- `listen_device_events` controls physical key, mouse button, wheel and raw mouse
+  motion callbacks. The default is `WhenFocused`. `Always` covers input OHOS
+  routes to the app. It does not install a system-wide input monitor.
+- Animated cursors accept OHOS image frames and a nonzero cycle duration. They
+  share the event-loop timer and pause while hidden or outside the window.
+- The root window's preferred theme and `set_theme` affect the whole Ability.
+  A child's initial theme cannot override the root. The host controls initial
+  root activation. Hiding a previously shown window uses minimization.
+- Monitor snapshots include native display positions when available. Logical
+  sizes use the window display's density. A new unparented sub-window can
+  target a display with `Fullscreen::Borderless(Some(monitor))`. An existing
+  window enters borderless fullscreen on its current display. The host does
+  not switch video modes.
+- File drags accept file URI lists with Copy or Move. Cursor warping and URL
+  cursors are unsupported. Explicit event-loop exit requests process termination
+  through the host plugin.
+
+## Dialogs and popups
+
+Pass the current main window's OHOS handle to `with_parent_window`. Obtain it
+after the main surface is ready and keep the parent alive while the child exists.
+WindowStage creates children of its main window. A missing parent or a handle
+from another child is rejected for these roles.
+
+```rust,ignore
+use winit::dpi::PhysicalPosition;
+use winit::raw_window_handle::HasWindowHandle;
+use winit::window::{WindowAttributes, WindowType};
+
+let parent = root.window_handle()?;
+// SAFETY: the host keeps the root and its surface alive for this dialog.
+let attrs = unsafe {
+    WindowAttributes::default().with_parent_window(Some(parent.as_raw()))
+};
+let dialog = event_loop.create_window(
+    attrs.with_window_type(WindowType::Dialog)
+        .with_modal(true)
+        .with_position(PhysicalPosition::new(110, 90)),
+)?;
+```
+
+A dialog is non-modal by default. A modal dialog blocks input to its parent
+while visible. A popup is borderless. Use `with_active(false)` to leave
+keyboard focus on the parent. Positions and `Moved` events for these roles
+are relative to the parent's content origin. Popups follow parent moves.
+`with_positioner` takes precedence over `with_position` and supports anchor,
+gravity, offset and display-edge adjustments. Use `set_positioner` to move an
+open popup to another anchor.
+
+## Clipboard and permission
+
+The backend does not request permission, inspect formats or read clipboard
+contents on startup, focus changes or ordinary key events. Initiate paste from
+an explicit user action. `ActiveEventLoop::clipboard()` queries the available
+formats and the pasteboard revision. Only `fetch_data_transfer` reads a payload.
+It delivers `WindowEvent::DataTransferReceived` to the window focused when the
+request was made. Match both the transfer ID and request serial. An ID expires
+when the pasteboard changes.
+
+For a single paste, an ArkUI `PasteButton` can provide temporary authorization.
+For an application-managed request, register the `PermissionPlugin` HAR, check
+the signing profile's ACL and add the following entry to `requestPermissions`
+in the application's `module.json5`. Supply a localized `paste_reason` string.
+
+```json
+{
+  "name": "ohos.permission.READ_PASTEBOARD",
+  "reason": "$string:paste_reason",
+  "usedScene": { "abilities": ["EntryAbility"], "when": "inuse" }
+}
+```
+
+On a paste action, use `ActiveEventLoopExtOpenHarmony` to start the asynchronous
+request. Its future owns the request. The caller can send the result to the
+application and wake the loop using an `EventLoopProxy`.
+
+```rust
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit_ohos::{task, ActiveEventLoopExtOpenHarmony};
+
+fn request_paste(
+    event_loop: &dyn ActiveEventLoop,
+    proxy: EventLoopProxy,
+    granted: std::sync::mpsc::Sender<bool>,
+) {
+    let request = event_loop.request_clipboard_read_permission();
+    task::spawn(async move {
+        let allowed = match request.await {
+            Ok(allowed) => allowed,
+            Err(error) => {
+                log::warn!("Paste permission request failed {error}");
+                false
+            }
+        };
+        if granted.send(allowed).is_ok() {
+            proxy.wake_up();
+        }
+    });
+}
+```
+
+In `proxy_wake_up`, consume the result once. Continue only if access was
+granted and the intended editor still has focus. The OS can revoke access
+at any time. Handle failure without automatically retrying.
+
+```rust
+use winit::data_transfer::TypeHint;
+
+if granted_rx.try_recv() == Ok(true) && window.has_focus() {
+    if let Ok(Some(id)) = event_loop.clipboard() {
+        if let Ok(serial) = event_loop.fetch_data_transfer(id, &TypeHint::Plaintext) {
+            self.pending_paste = Some((id, serial));
+        }
+    }
+}
+```
+
+`set_clipboard` submits the supported representations immediately. It does
+not read back the clipboard or prompt for read access. Supported types include
+UTF-8 text, HTML, RTF, file URI lists, encoded images and encoded audio with
+known formats. Send multiple files as a standalone URI list. An empty or
+unsupported offer fails without clearing the existing contents. Native
+pasteboard calls are synchronous. For heavy transfers the clipboard plugin
+can run on a worker.
+
 ## Features
 
 - NativeVSync (API 20+, with XComponent fallback) is enabled by default for frame
@@ -105,9 +243,9 @@ Install the matching ArkTS HAR factories in `NativeAbility.bridgePlugins`, using
 same Ability release as the Rust dependencies. The event loop registers the enabled
 Rust plugin facades automatically.
 
-Window commands, clipboard reads and file pickers are asynchronous. Use `task::spawn`
-and request a repaint when a result arrives; keep the Ability UI thread free of blocking
-bridge calls. `events::subscribe` exposes platform events without a Winit equivalent.
+Window commands, permission requests and file pickers use the asynchronous
+bridge. Use `task::spawn` and request a repaint when a result arrives. Keep the
+Ability UI thread free of blocking bridge calls. `events::subscribe` exposes platform events without a Winit equivalent.
 
 ## Example
 
@@ -125,7 +263,8 @@ cargo clippy --all-targets --all-features --target aarch64-unknown-linux-ohos --
 cargo fmt --check
 ```
 
-Run frame scheduler tests on the host without OHOS libraries:
+Run the host tests without OHOS libraries using
+`cargo test --locked --all-features`, or compile the scheduler tests directly:
 
 ```sh
 rustc --edition=2021 --test tests/frame_scheduler.rs -o /tmp/winit-ohos-frames

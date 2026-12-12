@@ -1929,7 +1929,7 @@ dependencies = [
  "futures-channel",
  "futures-executor",
  "ohos-arkui-sys",
- "ohos-display-sys",
+ "ohos-display-binding",
  "ohos-fileshare-binding",
  "ohos-fileuri-binding",
  "ohos-native-window-binding",
@@ -1952,6 +1952,7 @@ dependencies = [
  "openharmony-ability-plugin-window",
  "raw-window-handle",
  "tracing",
+ "winit-common",
  "winit-core",
 ]
 

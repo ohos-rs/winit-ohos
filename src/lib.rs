@@ -21,6 +21,7 @@ mod keycodes;
 mod main_wake;
 mod monitor;
 mod mouse;
+mod placement;
 pub mod plugins;
 mod resize_settle;
 mod safe_area;

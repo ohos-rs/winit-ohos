@@ -116,3 +116,64 @@ fn encoded_formats_report_their_actual_type() {
     }
     assert!(transfer::clipboard_formats(&["application/unknown".into()]).is_empty());
 }
+
+#[path = "../src/placement.rs"]
+mod placement;
+
+mod child_windows {
+    use super::placement::*;
+    use dpi::{LogicalPosition, LogicalSize, PhysicalPosition as Pos, PhysicalSize as Size};
+    use winit_core::window::{
+        WindowAnchor, WindowConstraintAdjustment as Adjust, WindowGravity, WindowPositioner,
+    };
+
+    fn anchor(adjust: Adjust) -> WindowPositioner {
+        WindowPositioner::new(
+            WindowAnchor::BottomRight,
+            (
+                LogicalPosition::new(80., 65.).into(),
+                LogicalSize::new(40., 17.5).into(),
+            ),
+            Pos::new(6, 5).into(),
+            WindowGravity::BottomRight,
+            adjust,
+        )
+    }
+
+    #[test]
+    fn anchor_is_relative_to_parent_content_in_physical_pixels() {
+        let origin = absolute(Pos::new(624, 362), Pos::new(0, 70));
+        let size = Size::new(520, 360);
+        let (offset, extent) = place(&anchor(Adjust::empty()), 2., size, origin, None);
+        assert_eq!(extent, size);
+        assert_eq!(offset, Pos::new(246, 170));
+        let screen = absolute(origin, offset);
+        assert_eq!(screen, Pos::new(870, 602));
+        assert_eq!(relative(origin, screen), offset);
+        assert_eq!(absolute(Pos::new(540, 370), offset), Pos::new(786, 540));
+    }
+
+    #[test]
+    fn anchor_constraints_use_display_edges_even_for_an_offset_parent() {
+        let origin = Pos::new(500, 300);
+        let size = Size::new(520, 360);
+        let rules = anchor(Adjust::SLIDE_X | Adjust::RESIZE_Y);
+        let (offset, extent) = place(&rules, 2., size, origin, Some(Size::new(1000, 700)));
+        assert_eq!(absolute(origin, offset), Pos::new(480, 470));
+        assert_eq!(extent, Size::new(520, 230));
+        assert_eq!(
+            place(&rules, 2., size, origin, None),
+            (Pos::new(246, 170), size)
+        );
+    }
+
+    #[test]
+    fn parent_offsets_allow_negative_coordinates_and_saturate_at_limits() {
+        let origin = Pos::new(100, -100);
+        assert_eq!(relative(origin, Pos::new(25, -150)), Pos::new(-75, -50));
+        assert_eq!(
+            absolute(origin, Pos::new(i32::MAX, i32::MIN)),
+            Pos::new(i32::MAX, i32::MIN)
+        );
+    }
+}
