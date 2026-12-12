@@ -62,40 +62,48 @@ impl EventLoopExtOpenHarmony for dyn CoreEventLoopProvider + '_ {
 
 /// Additional methods on [`ActiveEventLoop`] that are specific to OpenHarmony.
 pub trait ActiveEventLoopExtOpenHarmony {
-    /// Ask OHOS for permission to read the clipboard, without reading it.
+    /// Requests one OHOS runtime permission for an explicit user action.
     ///
-    /// Only call in response to an explicit paste action. The host must declare
-    /// `ohos.permission.READ_PASTEBOARD`, have the required signing entitlement
-    /// and register `PermissionPlugin`. An authorized system PasteButton is an
-    /// alternative for one-off pastes.
+    /// Pass the full permission name, such as `ohos.permission.READ_PASTEBOARD`.
+    /// The host must register `PermissionPlugin`, declare the permission in
+    /// `module.json5` and satisfy any signing requirements.
     ///
     /// Returns `Ok(true)` on grant, `Ok(false)` when access was not granted,
     /// and an error for an invalid request or a bridge failure.
-    /// The future owns the bridge request and may run on [`task::spawn`]. A
-    /// positive result is not cached. Recheck focus before requesting the data.
-    fn request_clipboard_read_permission(
+    /// The future owns the request and may run on [`task::spawn`]. This method
+    /// neither caches the grant nor accesses the protected resource.
+    fn request_permission(
         &self,
+        permission: &str,
     ) -> Pin<Box<dyn Future<Output = Result<bool, OsError>> + Send>> {
         use plugins::permission::PermissionExt;
-        let request = self
-            .openharmony_app()
-            .request_permission("ohos.permission.READ_PASTEBOARD");
+        let request = self.openharmony_app().request_permission(permission);
         Box::pin(async move {
             let results = request
                 .await
                 .map_err(|error| OsError::new(line!(), file!(), error.reason.clone()))?;
-            match results.first().map(|result| result.code) {
-                Some(0) => Ok(true),
-                Some(-1) => Ok(false),
-                Some(2) => Err(OsError::new(
+            let [result] = results.as_slice() else {
+                return Err(OsError::new(
                     line!(),
                     file!(),
-                    "OHOS rejected READ_PASTEBOARD. Check module.json5 and signing profile ACL",
+                    "Expected one OHOS permission result",
+                ));
+            };
+            let name = &result.permission;
+            match result.code {
+                0 => Ok(true),
+                -1 => Ok(false),
+                2 => Err(OsError::new(
+                    line!(),
+                    file!(),
+                    format!(
+                        "Invalid request for {name}. Check the permission name, module.json5 and signing requirements"
+                    ),
                 )),
-                _ => Err(OsError::new(
+                code => Err(OsError::new(
                     line!(),
                     file!(),
-                    "Unexpected OHOS clipboard permission result",
+                    format!("Unexpected OHOS permission result {code} for {name}"),
                 )),
             }
         })

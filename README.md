@@ -147,7 +147,43 @@ are relative to the parent's content origin. Popups follow parent moves.
 gravity, offset and display-edge adjustments. Use `set_positioner` to move an
 open popup to another anchor.
 
-## Clipboard and permission
+## Runtime permissions
+
+Use `ActiveEventLoopExtOpenHarmony::request_permission` for a single
+user-granted permission. Register the `PermissionPlugin` HAR and declare the
+permission in `module.json5`. Start the request when the user invokes the
+feature. The future owns the permission name and can run on `task::spawn`.
+It returns `Ok(true)` for a grant, `Ok(false)` for no grant and `Err` for an
+invalid request or bridge error. The backend does not cache the result.
+
+If a feature needs several permissions together, use the re-exported
+Ability plugin to retain each permission's name and result code in input
+order. Only code `0` indicates a grant. See the [OHOS authorization results](https://developer.huawei.com/consumer/cn/doc/harmonyOS-references/js-apis-permissionrequestresult/).
+A video recording action with audio can request both permissions in one call.
+
+```rust
+use winit::event_loop::ActiveEventLoop;
+use winit_ohos::{plugins::permission::PermissionExt, task, ActiveEventLoopExtOpenHarmony};
+
+fn request_recording(event_loop: &dyn ActiveEventLoop) {
+    let request = event_loop.openharmony_app().request_permission(vec![
+        "ohos.permission.CAMERA",
+        "ohos.permission.MICROPHONE",
+    ]);
+    task::spawn(async move {
+        match request.await {
+            Ok(results) => {
+                for result in results {
+                    log::info!("{} granted = {}", result.permission, result.code == 0);
+                }
+            }
+            Err(error) => log::warn!("Permission request failed {error}"),
+        }
+    });
+}
+```
+
+## Clipboard
 
 The backend does not request permission, inspect formats or read clipboard
 contents on startup, focus changes or ordinary key events. Initiate paste from
@@ -158,9 +194,9 @@ request was made. Match both the transfer ID and request serial. An ID expires
 when the pasteboard changes.
 
 For a single paste, an ArkUI `PasteButton` can provide temporary authorization.
-For an application-managed request, register the `PermissionPlugin` HAR, check
-the signing profile's ACL and add the following entry to `requestPermissions`
-in the application's `module.json5`. Supply a localized `paste_reason` string.
+For an application-managed request, check the signing profile's ACL and
+add the following entry to `requestPermissions` in the application's
+`module.json5`. Supply a localized `paste_reason` string.
 
 ```json
 {
@@ -183,7 +219,7 @@ fn request_paste(
     proxy: EventLoopProxy,
     granted: std::sync::mpsc::Sender<bool>,
 ) {
-    let request = event_loop.request_clipboard_read_permission();
+    let request = event_loop.request_permission("ohos.permission.READ_PASTEBOARD");
     task::spawn(async move {
         let allowed = match request.await {
             Ok(allowed) => allowed,
