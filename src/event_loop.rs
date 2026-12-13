@@ -129,13 +129,20 @@ struct Popup {
     active: bool,
 }
 
+#[derive(Debug, Default)]
+struct WindowLifecycle {
+    surface_available: bool,
+    dropped_by_app: bool,
+    closed: bool,
+}
+
 #[derive(Debug)]
 struct WindowState {
     popup: Option<Popup>,
     // WindowStage can only parent native sub-windows to its main window.
     parent: Option<std::sync::Weak<SharedWindowState>>,
     positioner: WindowPositioner,
-    lifecycle: crate::window_lifecycle::WindowLifecycle,
+    lifecycle: WindowLifecycle,
     close_requested: bool,
     clipboard_events: Vec<event::WindowEvent>,
     cursor: Option<Cursor>,
@@ -406,8 +413,9 @@ impl SharedWindowState {
     }
 
     fn sync_active(&self, state: &WindowState) {
-        self.frame.set_active(state.presentable());
-        if state.presentable() && state.redraw_pending {
+        let active = state.presentable();
+        self.frame.set_active(active);
+        if active && state.redraw_pending {
             self.frame.request_redraw();
         }
     }
@@ -436,8 +444,10 @@ impl WindowState {
     }
 
     fn presentable(&self) -> bool {
-        self.lifecycle
-            .presentable(self.visible && self.shown, self.minimized)
+        self.lifecycle.surface_available
+            && !self.occluded()
+            && !self.lifecycle.closed
+            && !self.lifecycle.dropped_by_app
     }
 
     fn occluded(&self) -> bool {
@@ -1089,9 +1099,20 @@ impl EventLoop {
         point: &TouchPointData,
         app: &mut dyn ApplicationHandler,
     ) {
-        if let Some(kind) = crate::stylus::tool_kind(point.event_tool_type)
-            .or_else(|| self.input.pen_metadata.map(|_| event::TabletToolKind::Pen))
-        {
+        use event::TabletToolKind;
+        use openharmony_ability::xcomponent::TouchPointTool;
+        let kind = match point.event_tool_type {
+            TouchPointTool::Pen => Some(TabletToolKind::Pen),
+            TouchPointTool::Rubber => Some(TabletToolKind::Eraser),
+            TouchPointTool::Brush => Some(TabletToolKind::Brush),
+            TouchPointTool::Pencil => Some(TabletToolKind::Pencil),
+            TouchPointTool::Airbrush => Some(TabletToolKind::Airbrush),
+            TouchPointTool::Lens => Some(TabletToolKind::Lens),
+            TouchPointTool::Unknown | TouchPointTool::Finger | TouchPointTool::Mouse => {
+                self.input.pen_metadata.map(|_| TabletToolKind::Pen)
+            }
+        };
+        if let Some(kind) = kind {
             let mut data = self
                 .input
                 .pen_metadata
@@ -1415,7 +1436,14 @@ impl EventLoop {
                 state,
                 position,
                 primary: true,
-                button: map_mouse_button(button),
+                button: match button {
+                    OhosMouseButton::LeftButton => ButtonSource::Mouse(MouseButton::Left),
+                    OhosMouseButton::RightButton => ButtonSource::Mouse(MouseButton::Right),
+                    OhosMouseButton::MiddleButton => ButtonSource::Mouse(MouseButton::Middle),
+                    OhosMouseButton::BackButton => ButtonSource::Mouse(MouseButton::Back),
+                    OhosMouseButton::ForwardButton => ButtonSource::Mouse(MouseButton::Forward),
+                    OhosMouseButton::NoneButton => ButtonSource::Unknown(0),
+                },
                 is_macos_activation_click: false,
             },
         );
@@ -1663,36 +1691,6 @@ impl EventLoop {
         (before != after).then_some(after)
     }
 
-    fn register_app_boxed(self, app: Box<dyn ApplicationHandler>) {
-        let host = self.openharmony_app.clone();
-        let mut running = Some((self, app));
-        host.run_loop(move |event| {
-            let Some((backend, app)) = running.as_mut() else { return };
-            backend.window_target.main_wake.begin_turn();
-            let destroyed = matches!(event, MainEvent::Destroy);
-            backend.single_iteration(event, app.as_mut());
-            if !backend.window_target.exiting() {
-                return;
-            }
-            // System teardown already owns the Ability lifecycle. Only an explicit
-            // application exit requests the host's process-termination command.
-            if !destroyed {
-                let bridge = backend.openharmony_app.bridge();
-                crate::task::spawn(async move {
-                    use crate::plugins::app_control::{AppControlBridgePlugin, TerminateRequest, TerminateResponse};
-                    let result = async {
-                        bridge?.call_sync_from_worker::<AppControlBridgePlugin, TerminateRequest, TerminateResponse>(
-                            "terminate", TerminateRequest { code: 0 },
-                        ).await
-                    }.await;
-                    if let Err(error) = result { warn!("OHOS terminate: {error}"); }
-                });
-            }
-            // The Ability keeps its callback. Release the timer and window table too.
-            running.take();
-        });
-    }
-
     pub fn create_proxy(&self) -> CoreEventLoopProxy {
         self.window_target.create_proxy()
     }
@@ -1811,13 +1809,31 @@ impl EventLoop {
             MainEvent::WindowRedraw(_) | MainEvent::SubWindowRedraw { .. } => Some(id),
             _ => None,
         };
-        let cause = if self.loop_running {
-            start_cause(self.window_target.control_flow(), self.wait_started)
-        } else {
+        let cause = if !self.loop_running {
             self.loop_running = true;
             StartCause::Init
+        } else {
+            let start = self.wait_started;
+            match self.window_target.control_flow() {
+                ControlFlow::Poll => StartCause::Poll,
+                ControlFlow::Wait => StartCause::WaitCancelled {
+                    start,
+                    requested_resume: None,
+                },
+                ControlFlow::WaitUntil(deadline) if Instant::now() >= deadline => {
+                    StartCause::ResumeTimeReached {
+                        start,
+                        requested_resume: deadline,
+                    }
+                }
+                ControlFlow::WaitUntil(deadline) => StartCause::WaitCancelled {
+                    start,
+                    requested_resume: Some(deadline),
+                },
+            }
         };
-        let proxy_wake_up = user_turn && self.window_target.event_loop_proxy.take_wake_up();
+        let proxy = &self.window_target.event_loop_proxy;
+        let proxy_wake_up = user_turn && proxy.wake_up.swap(false, Ordering::AcqRel);
         app.new_events(&self.window_target, cause);
         if !self.window_target.owns(GLOBAL_WINDOW) {
             let root = self
@@ -1843,26 +1859,29 @@ impl EventLoop {
         }
 
         for (id, status) in openharmony_ability::drain_pending_window_status() {
-            let Some(status) = crate::window_status::window_status(status) else {
+            // WindowStatusType also reports floating (4) and split screen (5).
+            if !(1..=5).contains(&status) {
                 warn!("Ignoring invalid OHOS window status: {status}");
                 continue;
-            };
+            }
             let id = WindowId::from_raw(id as usize);
             let shared = self.window_target.windows.lock().unwrap().get(&id).cloned();
             if let Some(shared) = shared {
                 let (changed, occluded, restored) = {
                     let mut state = shared.lock();
                     let old_occluded = state.occluded();
-                    let restored = state.minimized && !status.minimized;
-                    state.minimized = status.minimized;
-                    state.maximized = status.maximized;
-                    if status.fullscreen {
+                    let was_minimized = state.minimized;
+                    state.minimized = status == 3;
+                    state.maximized = status == 2;
+                    if status == 1 {
                         state.fullscreen.get_or_insert(Fullscreen::Borderless(None));
                     } else {
                         state.fullscreen = None;
                     }
                     shared.sync_active(&state);
-                    (old_occluded != state.occluded(), state.occluded(), restored)
+                    let occluded = state.occluded();
+                    let restored = was_minimized && !state.minimized;
+                    (old_occluded != occluded, occluded, restored)
                 };
                 if changed && self.window_target.owns(id) {
                     app.window_event(
@@ -2176,7 +2195,7 @@ impl EventLoop {
                 );
                 {
                     let mut state = self.window_target.shared.lock();
-                    state.lifecycle.surface_created();
+                    state.lifecycle.surface_available = true;
                     state.resize_settle.extend(Instant::now());
                     state.invalidate_cursor();
                     self.window_target.shared.sync_active(&state);
@@ -2290,7 +2309,7 @@ impl EventLoop {
         );
         {
             let mut state = self.window_target.shared.lock();
-            state.lifecycle.surface_created();
+            state.lifecycle.surface_available = true;
             state.resize_settle.extend(Instant::now());
             state.invalidate_cursor();
             self.window_target.shared.sync_active(&state);
@@ -2325,7 +2344,10 @@ impl EventLoop {
         state.surface_position = PhysicalPosition::new(content_rect.left, content_rect.top);
         state.outer_size = nonzero_size_or(outer_size, surface_size);
         state.position = PhysicalPosition::new(window_rect.left, window_rect.top);
-        state.scale_factor = display_scale(&self.openharmony_app, state.display_id);
+        state.scale_factor = display_scale(
+            &self.openharmony_app,
+            crate::monitor::current(state.display_id).as_ref(),
+        );
         state.theme = theme(self.openharmony_app.config().color_mode);
         let requested = state.pending_surface_size.take();
         drop(state);
@@ -2583,7 +2605,10 @@ impl EventLoop {
     ) {
         let real_id = shared.lock().real_window_id;
         let display = real_id.and_then(window_display).or(fallback);
-        let scale_factor = display_scale(&self.openharmony_app, display);
+        let scale_factor = display_scale(
+            &self.openharmony_app,
+            crate::monitor::current(display).as_ref(),
+        );
         let current_size = {
             let mut state = shared.lock();
             state.display_id = display;
@@ -2688,7 +2713,44 @@ impl EventLoopProvider for EventLoop {
 
 impl EventLoopExtRegister for EventLoop {
     fn register_app(self: Box<Self>, app: Box<dyn ApplicationHandler>) {
-        (*self).register_app_boxed(app);
+        let host = self.openharmony_app.clone();
+        let mut running = Some((*self, app));
+        host.run_loop(move |event| {
+            let Some((backend, app)) = running.as_mut() else {
+                return;
+            };
+            backend.window_target.main_wake.begin_turn();
+            let destroyed = matches!(event, MainEvent::Destroy);
+            backend.single_iteration(event, app.as_mut());
+            if !backend.window_target.exiting() {
+                return;
+            }
+            // System teardown already owns the Ability lifecycle. Only an explicit
+            // application exit requests the host's process-termination command.
+            if !destroyed {
+                let bridge = backend.openharmony_app.bridge();
+                crate::task::spawn(async move {
+                    use crate::plugins::app_control::{
+                        AppControlBridgePlugin, TerminateRequest, TerminateResponse,
+                    };
+                    let result = async {
+                        bridge?
+                            .call_sync_from_worker::<
+                                AppControlBridgePlugin,
+                                TerminateRequest,
+                                TerminateResponse,
+                            >("terminate", TerminateRequest { code: 0 })
+                            .await
+                    }
+                    .await;
+                    if let Err(error) = result {
+                        warn!("OHOS terminate: {error}");
+                    }
+                });
+            }
+            // The Ability keeps its callback. Release the timer and window table too.
+            running.take();
+        });
     }
 }
 
@@ -2717,10 +2779,6 @@ impl EventLoopProxy {
             wake_up: AtomicBool::new(false),
             main_wake: crate::frame::main_wake(&app),
         }
-    }
-
-    fn take_wake_up(&self) -> bool {
-        self.wake_up.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -2937,7 +2995,7 @@ impl RootActiveEventLoop for ActiveEventLoop {
     }
 
     fn primary_monitor(&self) -> Option<CoreMonitorHandle> {
-        crate::monitor::primary()
+        crate::monitor::current(None)
     }
 
     fn system_theme(&self) -> Option<Theme> {
@@ -3076,10 +3134,7 @@ impl Window {
             .or_else(|| parent.as_ref().and_then(|p| p.lock().display_id))
             .or_else(|| u64::try_from(el.app.config().display_id).ok());
         let monitor = crate::monitor::current(display_id);
-        let scale = monitor
-            .as_ref()
-            .map(|m| m.scale_factor())
-            .unwrap_or_else(|| scale_factor(&el.app));
+        let scale = display_scale(&el.app, monitor.as_ref());
         let mut size = attrs
             .surface_size
             .map(|s| s.to_physical::<u32>(scale))
@@ -3378,6 +3433,8 @@ impl Window {
 
     fn update_ime(&self, data: window::ImeRequestData) {
         use openharmony_ability::ime::Rect;
+        // IME_ERR_DETACHED and IME_ERR_CLIENT_NOT_EDITABLE.
+        const STALE_IME_ERRORS: [u32; 2] = [12_800_009, 12_800_016];
         let window_id = self.id.into_raw() as i64;
         let mut stale_context = None;
         let Some(caps) = self.shared.lock().ime_capabilities else {
@@ -3404,7 +3461,7 @@ impl Window {
                 .with_ime_for(window_id, |ime| ime.try_update_text_state(text_state))
             {
                 warn!("Cannot update OHOS IME text state: {error}");
-                if is_stale_ime_error(error.code()) {
+                if STALE_IME_ERRORS.contains(&error.code()) {
                     stale_context = Some("on update_ime_text_state");
                 }
             }
@@ -3418,7 +3475,7 @@ impl Window {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     warn!("Cannot configure OHOS IME: {error}");
-                    if is_stale_ime_error(error.code()) {
+                    if STALE_IME_ERRORS.contains(&error.code()) {
                         stale_context = Some("on configure_ime");
                     }
                 }
@@ -3443,19 +3500,16 @@ impl Window {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     warn!("Cannot position OHOS IME: {error}");
-                    if is_stale_ime_error(error.code()) {
+                    if STALE_IME_ERRORS.contains(&error.code()) {
                         stale_context = Some("on update_ime_cursor");
                     }
                 }
                 Err(error) => warn!("Cannot position OHOS IME: {error}"),
             }
         }
-        if let Some(context) = stale_context {
-            self.recover_stale_ime(window_id, context);
-        }
-    }
-
-    fn recover_stale_ime(&self, window_id: i64, context: &str) {
+        let Some(context) = stale_context else {
+            return;
+        };
         let should_attach = {
             let mut state = self.shared.lock();
             if state.ime_capabilities.is_some() {
@@ -3608,7 +3662,7 @@ impl CoreWindow for Window {
     }
 
     fn primary_monitor(&self) -> Option<CoreMonitorHandle> {
-        crate::monitor::primary()
+        crate::monitor::current(None)
     }
 
     fn available_monitors(&self) -> Box<dyn Iterator<Item = CoreMonitorHandle>> {
@@ -3669,11 +3723,45 @@ impl CoreWindow for Window {
     }
 
     fn safe_area(&self) -> PhysicalInsets<u32> {
-        if self.id == GLOBAL_WINDOW {
-            safe_area(&self.app)
-        } else {
-            PhysicalInsets::default()
+        if self.id != GLOBAL_WINDOW {
+            return PhysicalInsets::default();
         }
+
+        let mut top = 0;
+        let mut left = 0;
+        let mut bottom = 0;
+        let mut right = 0;
+        let content = self.app.content_rect();
+        let vertical = |rect: Rect| {
+            if rect.width <= 0
+                || i64::from(rect.left) >= i64::from(content.left) + i64::from(content.width)
+                || i64::from(rect.left) + i64::from(rect.width) <= i64::from(content.left)
+            {
+                return (0, 0);
+            }
+            crate::safe_area::edge_insets(content.top, content.height, rect.top, rect.height)
+        };
+        let horizontal = |rect: Rect| {
+            if rect.height <= 0
+                || i64::from(rect.top) >= i64::from(content.top) + i64::from(content.height)
+                || i64::from(rect.top) + i64::from(rect.height) <= i64::from(content.top)
+            {
+                return (0, 0);
+            }
+            crate::safe_area::edge_insets(content.left, content.width, rect.left, rect.width)
+        };
+
+        for (area_type, area) in self.app.avoid_areas() {
+            if !area.visible || matches!(area_type, AvoidAreaType::Keyboard) {
+                continue;
+            }
+            top = top.max(vertical(area.top_rect).0);
+            left = left.max(horizontal(area.left_rect).0);
+            bottom = bottom.max(vertical(area.bottom_rect).1);
+            right = right.max(horizontal(area.right_rect).1);
+        }
+
+        PhysicalInsets::new(top, left, bottom, right)
     }
 
     fn set_min_surface_size(&self, size: Option<Size>) {
@@ -3890,15 +3978,10 @@ impl CoreWindow for Window {
                 state.ime_surrounding = None;
                 drop(state);
                 self.update_ime(data);
-                if self.has_focus() && self.app.is_text_input_ready_for(window_id) {
-                    let attached = show_ime_for(&self.app, window_id, "on ImeRequest::Enable");
-                    if !attached {
-                        let mut state = self.shared.lock();
-                        if state.ime_capabilities.is_some() {
-                            state.ime_reattach_needed = true;
-                        }
-                    }
-                } else {
+                let attached = self.has_focus()
+                    && self.app.is_text_input_ready_for(window_id)
+                    && show_ime_for(&self.app, window_id, "on ImeRequest::Enable");
+                if !attached {
                     let mut state = self.shared.lock();
                     if state.ime_capabilities.is_some() {
                         state.ime_reattach_needed = true;
@@ -3918,7 +4001,11 @@ impl CoreWindow for Window {
                 state.ime_preedit_active = false;
                 state.ime_surrounding = None;
                 drop(state);
-                hide_ime_for(&self.app, window_id);
+                let _ = self.app.set_text_input_active_for(window_id, false);
+                self.app.hide_keyboard_for(window_id);
+                if let Err(error) = self.app.try_detach_ime_for(window_id) {
+                    warn!("Cannot detach OHOS IME for window {window_id}: {error}");
+                }
             }
             _ => return Err(ImeRequestError::NotSupported),
         }
@@ -4145,7 +4232,7 @@ impl CoreWindow for Window {
 }
 
 fn physical_size(width: i32, height: i32) -> PhysicalSize<u32> {
-    PhysicalSize::new(nonnegative_u32(width), nonnegative_u32(height))
+    PhysicalSize::new(width.max(0) as u32, height.max(0) as u32)
 }
 
 fn window_display(id: i32) -> Option<u64> {
@@ -4155,12 +4242,11 @@ fn window_display(id: i32) -> Option<u64> {
         .map(|p| u64::from(p.display_id))
 }
 
-fn display_scale(app: &OpenHarmonyApp, display_id: Option<u64>) -> f64 {
-    crate::monitor::current(display_id).map_or_else(|| scale_factor(app), |m| m.scale_factor())
-}
-
-fn scale_factor(app: &OpenHarmonyApp) -> f64 {
-    sanitize_scale_factor(app.scale() as f64)
+fn display_scale(app: &OpenHarmonyApp, monitor: Option<&CoreMonitorHandle>) -> f64 {
+    monitor.map_or_else(
+        || sanitize_scale_factor(app.scale() as f64),
+        |m| m.scale_factor(),
+    )
 }
 
 fn sanitize_scale_factor(scale_factor: f64) -> f64 {
@@ -4197,10 +4283,6 @@ fn touch_phase_from_gesture(phase: OhosGesturePhase) -> TouchPhase {
     }
 }
 
-fn nonnegative_u32(value: i32) -> u32 {
-    u32::try_from(value).unwrap_or(0)
-}
-
 fn nonzero_size_or(preferred: PhysicalSize<u32>, fallback: PhysicalSize<u32>) -> PhysicalSize<u32> {
     if preferred.width == 0 || preferred.height == 0 {
         fallback
@@ -4215,61 +4297,6 @@ fn theme(color_mode: ColorMode) -> Option<Theme> {
         ColorMode::Light => Some(Theme::Light),
         ColorMode::NoSet => None,
     }
-}
-
-fn map_mouse_button(button: OhosMouseButton) -> ButtonSource {
-    let button = match button {
-        OhosMouseButton::LeftButton => MouseButton::Left,
-        OhosMouseButton::RightButton => MouseButton::Right,
-        OhosMouseButton::MiddleButton => MouseButton::Middle,
-        OhosMouseButton::BackButton => MouseButton::Back,
-        OhosMouseButton::ForwardButton => MouseButton::Forward,
-        OhosMouseButton::NoneButton => return ButtonSource::Unknown(0),
-    };
-    ButtonSource::Mouse(button)
-}
-
-fn safe_area(app: &OpenHarmonyApp) -> PhysicalInsets<u32> {
-    let mut top = 0;
-    let mut left = 0;
-    let mut bottom = 0;
-    let mut right = 0;
-    let content = app.content_rect();
-    let vertical = |rect: Rect| {
-        if rect.width <= 0
-            || i64::from(rect.left) >= i64::from(content.left) + i64::from(content.width)
-            || i64::from(rect.left) + i64::from(rect.width) <= i64::from(content.left)
-        {
-            return (0, 0);
-        }
-        crate::safe_area::edge_insets(content.top, content.height, rect.top, rect.height)
-    };
-    let horizontal = |rect: Rect| {
-        if rect.height <= 0
-            || i64::from(rect.top) >= i64::from(content.top) + i64::from(content.height)
-            || i64::from(rect.top) + i64::from(rect.height) <= i64::from(content.top)
-        {
-            return (0, 0);
-        }
-        crate::safe_area::edge_insets(content.left, content.width, rect.left, rect.width)
-    };
-
-    for (area_type, area) in app.avoid_areas() {
-        if !area.visible || matches!(area_type, AvoidAreaType::Keyboard) {
-            continue;
-        }
-        top = top.max(vertical(area.top_rect).0);
-        left = left.max(horizontal(area.left_rect).0);
-        bottom = bottom.max(vertical(area.bottom_rect).1);
-        right = right.max(horizontal(area.right_rect).1);
-    }
-
-    PhysicalInsets::new(top, left, bottom, right)
-}
-
-fn is_stale_ime_error(code: u32) -> bool {
-    // 12800009 = IME_ERR_DETACHED, 12800016 = IME_ERR_CLIENT_NOT_EDITABLE
-    matches!(code, 12_800_009 | 12_800_016)
 }
 
 fn ime_configuration(
@@ -4303,7 +4330,8 @@ fn ime_configuration(
     (enter_key, input_type)
 }
 
-fn configure_ime_key_consumption(app: &OpenHarmonyApp, window_id: i64) {
+fn attach_ime_for(app: &OpenHarmonyApp, window_id: i64, context: &str) -> bool {
+    let _ = app.set_text_input_active_for(window_id, true);
     if openharmony_ability::version::sdk_api_version() >= 26 {
         if let Err(error) = app.with_ime_for(window_id, |ime| {
             ime.set_consume_key_events(true);
@@ -4311,11 +4339,6 @@ fn configure_ime_key_consumption(app: &OpenHarmonyApp, window_id: i64) {
             warn!("Cannot configure OHOS IME key consumption: {error}");
         }
     }
-}
-
-fn attach_ime_for(app: &OpenHarmonyApp, window_id: i64, context: &str) -> bool {
-    let _ = app.set_text_input_active_for(window_id, true);
-    configure_ime_key_consumption(app, window_id);
     if let Err(error) = app.try_attach_ime_for(window_id) {
         warn!("Cannot attach OHOS IME {context}: {error}");
         return false;
@@ -4337,33 +4360,6 @@ fn show_ime_for(app: &OpenHarmonyApp, window_id: i64, context: &str) -> bool {
             warn!("Cannot show OHOS keyboard {context}: {error}");
             false
         }
-    }
-}
-
-fn hide_ime_for(app: &OpenHarmonyApp, window_id: i64) {
-    let _ = app.set_text_input_active_for(window_id, false);
-    app.hide_keyboard_for(window_id);
-    if let Err(error) = app.try_detach_ime_for(window_id) {
-        warn!("Cannot detach OHOS IME for window {window_id}: {error}");
-    }
-}
-
-fn start_cause(control_flow: ControlFlow, start: Instant) -> StartCause {
-    let now = Instant::now();
-    match control_flow {
-        ControlFlow::Poll => StartCause::Poll,
-        ControlFlow::Wait => StartCause::WaitCancelled {
-            start,
-            requested_resume: None,
-        },
-        ControlFlow::WaitUntil(deadline) if now >= deadline => StartCause::ResumeTimeReached {
-            start,
-            requested_resume: deadline,
-        },
-        ControlFlow::WaitUntil(deadline) => StartCause::WaitCancelled {
-            start,
-            requested_resume: Some(deadline),
-        },
     }
 }
 

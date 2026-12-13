@@ -50,10 +50,16 @@ impl TypedData for Files {
 }
 
 pub(crate) fn file_uris(data: SendData) -> Result<Vec<String>, TransferError> {
+    let parse = |text: &str| {
+        text.lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_owned)
+            .collect()
+    };
     let uris = match data {
         SendData::Uris(uris) => uris,
-        SendData::String(text) => parse_uris(&text),
-        SendData::Bytes(bytes) => parse_uris(
+        SendData::String(text) => parse(&text),
+        SendData::Bytes(bytes) => parse(
             std::str::from_utf8(&bytes).map_err(|error| OsError::new(line!(), file!(), error))?,
         ),
         _ => return Err(NotSupportedError::new("expected a URI list").into()),
@@ -66,13 +72,6 @@ pub(crate) fn file_uris(data: SendData) -> Result<Vec<String>, TransferError> {
         return Err(NotSupportedError::new("OHOS requires nonempty file:// URI lists").into());
     }
     Ok(uris)
-}
-
-fn parse_uris(text: &str) -> Vec<String> {
-    text.lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_owned)
-        .collect()
 }
 
 const fn image(ext: &'static str) -> TypeHint {

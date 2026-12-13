@@ -124,10 +124,6 @@ pub(crate) fn current(display: Option<u64>) -> Option<MonitorHandle> {
     cached(|displays| displays.find(display).map(|m| MonitorHandle(m.clone())))
 }
 
-pub(crate) fn primary() -> Option<MonitorHandle> {
-    current(None)
-}
-
 pub(crate) fn refresh_rate_hz(display: Option<u64>) -> u32 {
     cached(|displays| {
         displays

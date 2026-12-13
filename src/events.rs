@@ -1,8 +1,9 @@
 //! Platform events without a cross-platform winit equivalent.
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Mutex};
 
 static PENDING: AtomicBool = AtomicBool::new(false);
+static SUBSCRIBERS: Mutex<Vec<mpsc::Sender<PlatformEvent>>> = Mutex::new(Vec::new());
 
 pub(crate) fn take_pending() -> bool {
     PENDING.swap(false, Ordering::AcqRel)
@@ -22,18 +23,15 @@ pub enum PlatformEvent {
     #[cfg(feature = "extended-plugins")]
     ScreenReader(bool),
 }
-fn subscribers() -> &'static Mutex<Vec<mpsc::Sender<PlatformEvent>>> {
-    static SUBSCRIBERS: OnceLock<Mutex<Vec<mpsc::Sender<PlatformEvent>>>> = OnceLock::new();
-    SUBSCRIBERS.get_or_init(Default::default)
-}
+
 /// Drain this receiver during the application's next UI update.
 pub fn subscribe() -> mpsc::Receiver<PlatformEvent> {
     let (tx, rx) = mpsc::channel();
-    subscribers().lock().unwrap().push(tx);
+    SUBSCRIBERS.lock().unwrap().push(tx);
     rx
 }
 pub(crate) fn emit(event: PlatformEvent) {
-    subscribers()
+    SUBSCRIBERS
         .lock()
         .unwrap()
         .retain(|tx| tx.send(event.clone()).is_ok());
@@ -43,6 +41,7 @@ pub(crate) fn emit(event: PlatformEvent) {
 #[cfg(feature = "extended-plugins")]
 pub(crate) fn register_plugins(app: &openharmony_ability::OpenHarmonyApp) {
     use crate::plugins::{accessibility::AccessibilityClient, menu, system_state};
+    use std::sync::OnceLock;
     static REGISTERED: OnceLock<()> = OnceLock::new();
     REGISTERED.get_or_init(|| {
         let (menu_tx, menu_rx) = crossbeam_channel::unbounded();

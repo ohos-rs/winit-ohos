@@ -28,8 +28,6 @@ mod safe_area;
 pub mod task;
 mod timer;
 mod transfer;
-mod window_lifecycle;
-mod window_status;
 
 use std::{future::Future, pin::Pin};
 use winit_core::error::OsError;
