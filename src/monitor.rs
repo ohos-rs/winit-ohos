@@ -42,7 +42,17 @@ impl MonitorHandleProvider for Monitor {
         ))
     }
     fn video_modes(&self) -> Box<dyn Iterator<Item = VideoMode>> {
-        Box::new(self.current_video_mode().into_iter())
+        let rates = crate::placement::merge_refresh_rates(
+            openharmony_ability::display_supported_refresh_rates(self.id),
+            self.rate,
+        );
+        if rates.is_empty() {
+            return Box::new(self.current_video_mode().into_iter());
+        }
+        let size = self.size;
+        Box::new(rates.into_iter().map(move |rate| {
+            VideoMode::new(size, None, NonZeroU32::new(rate.saturating_mul(1000)))
+        }))
     }
 }
 

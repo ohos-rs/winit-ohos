@@ -12,7 +12,6 @@ import { FilesPlugin } from '@ohos-rs/ability-plugin-files';
 import { MenuPlugin } from '@ohos-rs/ability-plugin-menu';
 import { NotificationPlugin } from '@ohos-rs/ability-plugin-notification';
 import { PermissionPlugin } from '@ohos-rs/ability-plugin-permission';
-import { ProcessPlugin } from '@ohos-rs/ability-plugin-process';
 import { SystemStatePlugin } from '@ohos-rs/ability-plugin-system-state';
 import { UrlPlugin } from '@ohos-rs/ability-plugin-url';
 import { WindowPlugin } from '@ohos-rs/ability-plugin-window';
@@ -32,10 +31,10 @@ class DemoWindowPlugin extends WindowPlugin {
 export default class EntryAbility extends NativeAbility {
   public moduleName: string = 'winit_ohos_demo';
   public defaultPage: boolean = true;
+  public independentWindowAbility: string = 'WindowAbility';
   public bridgePlugins = [
     new LazyPlugin(() => new MenuPlugin()),
     new LazyPlugin(() => new NotificationPlugin({ scheme: 'winit-ohos-demo' })),
-    new LazyPlugin(() => new ProcessPlugin()),
     new LazyPlugin(() => new SystemStatePlugin()),
     new LazyPlugin(() => new AccessibilityPlugin()),
     new LazyPlugin(() => new PermissionPlugin()),

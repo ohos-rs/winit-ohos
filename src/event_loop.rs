@@ -8,16 +8,17 @@ use std::time::Instant;
 
 use openharmony_ability::xcomponent::{
     Action, KeyCode as Keycode, MouseAction as OhosMouseAction, MouseButton as OhosMouseButton,
-    MouseEventData, TouchEvent, TouchEventData, TouchPointData,
+    TouchEvent, TouchPointData,
 };
 use tracing::{trace, warn};
 
 use openharmony_ability::{
-    arkui::arkui_input_binding::{UIInputAction, UIInputEvent, UIInputSourceType, UIInputToolType},
+    arkui::arkui_input_binding::{UIInputAction, UIInputSourceType, UIInputToolType},
     ime::KeyboardStatus,
     ArkUiInputEvent, AvoidAreaType, ColorMode, Configuration, Event as MainEvent, GestureEvent,
     GesturePhase as OhosGesturePhase, ImeEvent, InputEvent, KeyboardEventData,
-    KeyboardInputDelivery, OpenHarmonyApp, Rect, XComponentInputEvent,
+    KeyboardInputDelivery, MouseInputData, OpenHarmonyApp, Rect, TouchInputData,
+    XComponentInputEvent,
 };
 
 use dpi::{PhysicalInsets, PhysicalPosition, PhysicalSize, Position, Size};
@@ -40,7 +41,7 @@ use winit_core::event_loop::{
     EventLoopProvider, EventLoopProxy as CoreEventLoopProxy, EventLoopProxyProvider,
     OwnedDisplayHandle as CoreOwnedDisplayHandle,
 };
-use winit_core::keyboard::{ModifiersKeys, ModifiersState};
+use winit_core::keyboard::{Key, ModifiersKeys, ModifiersState};
 use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle};
 use winit_core::window::{
     self, CursorGrabMode, ImeCapabilities, ImePurpose, ImeRequest, ImeRequestError,
@@ -72,8 +73,7 @@ pub struct EventLoop {
 struct InputState {
     primary_pointer: Option<FingerId>,
     pressed_fingers: HashSet<i32>,
-    last_pointer: Option<openharmony_ability::PointerInputData>,
-    pen_metadata: Option<openharmony_ability::StylusInputData>,
+    mouse_device_id: Option<DeviceId>,
     mouse_inside: bool,
     pressed_mouse_buttons: Vec<OhosMouseButton>,
     modifiers: ModifiersState,
@@ -81,6 +81,8 @@ struct InputState {
     caps_lock: bool,
     num_lock: bool,
     pressed_keys: Vec<Keycode>,
+    delivered_keys: Vec<(Keycode, Key)>,
+    axis_pinch_scale: Option<f64>,
 }
 
 impl Default for InputState {
@@ -88,8 +90,7 @@ impl Default for InputState {
         Self {
             primary_pointer: None,
             pressed_fingers: HashSet::new(),
-            last_pointer: None,
-            pen_metadata: None,
+            mouse_device_id: None,
             mouse_inside: false,
             pressed_mouse_buttons: Vec::new(),
             modifiers: ModifiersState::empty(),
@@ -97,6 +98,8 @@ impl Default for InputState {
             caps_lock: false,
             num_lock: true,
             pressed_keys: Vec::new(),
+            delivered_keys: Vec::new(),
+            axis_pinch_scale: None,
         }
     }
 }
@@ -121,6 +124,7 @@ struct WindowDrag {
     pointer: PhysicalPosition<f64>,
     position: PhysicalPosition<i32>,
     size: PhysicalSize<u32>,
+    moved: bool,
 }
 
 #[derive(Debug)]
@@ -136,7 +140,8 @@ struct WindowLifecycle {
     closed: bool,
 }
 
-#[derive(Debug)]
+type DeferredTask = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 struct WindowState {
     popup: Option<Popup>,
     // WindowStage can only parent native sub-windows to its main window.
@@ -159,8 +164,15 @@ struct WindowState {
     focus_emitted: bool,
     visible: bool,
     shown: bool,
+    independent: bool,
+    privacy_pending: bool,
+    deferred_tasks: Option<Vec<DeferredTask>>,
+    deferred_dropped: bool,
+    deferred_minimized: bool,
+    host_materialized: bool,
     theme: Option<Theme>,
     ime_capabilities: Option<ImeCapabilities>,
+    ime_generation: u64,
     ime_reattach_needed: bool,
     ime_preedit_active: bool,
     title: String,
@@ -170,19 +182,43 @@ struct WindowState {
     minimized: bool,
     maximized: bool,
     fullscreen: Option<Fullscreen>,
+    background_color: Option<u32>,
     min_size: Option<PhysicalSize<u32>>,
     max_size: Option<PhysicalSize<u32>>,
     real_window_id: Option<i32>,
     display_id: Option<u64>,
+    display_dirty: bool,
     redraw_pending: bool,
     resize_settle: crate::resize_settle::ResizeSettle,
     pointer_position: PhysicalPosition<f64>,
     dragging: Option<WindowDrag>,
+    move_request: crate::plugins::window::WindowMoveSubscription,
     resize_increments: Option<PhysicalSize<u32>>,
     ime_edits: Vec<crate::ImeEdit>,
     /// Set once the application calls `take_ime_edits`; until then no edits are queued.
     native_ime_edits: bool,
     ime_surrounding: Option<crate::ime_text::SurroundingText>,
+}
+
+impl fmt::Debug for WindowState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowState")
+            .field("visible", &self.visible)
+            .field("shown", &self.shown)
+            .field("independent", &self.independent)
+            .field("privacy_pending", &self.privacy_pending)
+            .field(
+                "deferred_tasks",
+                &self.deferred_tasks.as_ref().map(Vec::len),
+            )
+            .field("deferred_dropped", &self.deferred_dropped)
+            .field("deferred_minimized", &self.deferred_minimized)
+            .field("host_materialized", &self.host_materialized)
+            .field("display_id", &self.display_id)
+            .field("display_dirty", &self.display_dirty)
+            .field("move_request", &self.move_request.is_pending())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SharedWindowState {
@@ -218,8 +254,15 @@ impl SharedWindowState {
                 focus_emitted: false,
                 visible,
                 shown: true,
+                independent: false,
+                privacy_pending: false,
+                deferred_tasks: None,
+                deferred_dropped: false,
+                deferred_minimized: false,
+                host_materialized: true,
                 theme: theme(app.config().color_mode),
                 ime_capabilities: None,
+                ime_generation: 0,
                 ime_reattach_needed: false,
                 ime_preedit_active: false,
                 title: String::new(),
@@ -229,20 +272,40 @@ impl SharedWindowState {
                 minimized: false,
                 maximized: false,
                 fullscreen: None,
+                background_color: None,
                 min_size: None,
                 max_size: None,
                 real_window_id: None,
                 display_id: u64::try_from(app.config().display_id).ok(),
+                display_dirty: false,
                 redraw_pending: false,
                 resize_settle: Default::default(),
                 pointer_position: PhysicalPosition::default(),
                 dragging: None,
+                move_request: crate::plugins::window::WindowMoveSubscription::new(id),
                 resize_increments: None,
                 ime_edits: Vec::new(),
                 native_ime_edits: false,
                 ime_surrounding: None,
             }),
         }
+    }
+
+    fn enqueue_locked(
+        &self,
+        state: &mut WindowState,
+        task: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        if let Some(tasks) = &mut state.deferred_tasks {
+            tasks.push(Box::pin(task));
+        } else {
+            self.commands.push(task);
+        }
+    }
+
+    fn enqueue(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut state = self.lock();
+        self.enqueue_locked(&mut state, task);
     }
 
     fn request_redraw(&self) {
@@ -268,7 +331,7 @@ impl SharedWindowState {
         let client = crate::plugins::window::WindowClient::new(app);
         let shared = self.clone();
         let id = id.into_raw() as i64;
-        self.commands.push(async move {
+        self.enqueue_locked(state, async move {
             {
                 let state = shared.lock();
                 if state.lifecycle.dropped_by_app
@@ -325,7 +388,7 @@ impl SharedWindowState {
         true
     }
 
-    fn request_size(&self, app: &OpenHarmonyApp, id: WindowId, size: PhysicalSize<u32>) {
+    fn request_size(self: &Arc<Self>, app: &OpenHarmonyApp, id: WindowId, size: PhysicalSize<u32>) {
         let mut state = self.lock();
         if !state.lifecycle.surface_available {
             // Only the content-to-outer conversion needs XComponent geometry.
@@ -343,7 +406,14 @@ impl SharedWindowState {
             .height
             .saturating_add(outer.height.saturating_sub(surface.height));
         let client = crate::plugins::window::WindowClient::new(app);
-        self.commands.push(async move {
+        let state = self.clone();
+        self.enqueue(async move {
+            {
+                let locked = state.lock();
+                if locked.lifecycle.dropped_by_app || locked.lifecycle.closed {
+                    return;
+                }
+            }
             let result = async {
                 client?
                     .resize_window(id.into_raw() as i64, width.into(), height.into())
@@ -371,7 +441,13 @@ impl SharedWindowState {
         let shared = self.clone();
         let client = crate::plugins::window::WindowClient::new(app);
         let id = id.into_raw() as i64;
-        self.commands.push(async move {
+        self.enqueue(async move {
+            {
+                let locked = shared.lock();
+                if locked.lifecycle.dropped_by_app || locked.lifecycle.closed {
+                    return;
+                }
+            }
             while let Some(target) = shared.geometry.take() {
                 let result = async {
                     let client = client.as_ref().map_err(|error| {
@@ -446,6 +522,7 @@ impl WindowState {
     fn presentable(&self) -> bool {
         self.lifecycle.surface_available
             && !self.occluded()
+            && !self.privacy_pending
             && !self.lifecycle.closed
             && !self.lifecycle.dropped_by_app
     }
@@ -546,10 +623,11 @@ impl EventLoop {
         id: Option<DeviceId>,
         event: event::DeviceEvent,
     ) {
-        match self.window_target.device_events.get() {
-            DeviceEvents::Never => (),
-            DeviceEvents::WhenFocused if !self.window_target.shared.lock().focused => (),
-            _ => app.device_event(&self.window_target, id, event),
+        if allows_device_events(
+            self.window_target.device_events.get(),
+            self.window_target.shared.lock().focused,
+        ) {
+            app.device_event(&self.window_target, id, event);
         }
     }
 
@@ -575,37 +653,7 @@ impl EventLoop {
         match event {
             InputEvent::XComponent(event) => match event {
                 XComponentInputEvent::Touch(motion_event) => {
-                    let mouse_tool = motion_event
-                        .touch_points
-                        .iter()
-                        .find(|point| point.id == motion_event.id)
-                        .is_some_and(|point| {
-                            point.event_tool_type
-                                == openharmony_ability::xcomponent::TouchPointTool::Mouse
-                        });
-                    let pointer = self
-                        .input
-                        .last_pointer
-                        .filter(|p| p.timestamp == motion_event.timestamp);
-                    if mouse_tool
-                        || crate::mouse::emulated_touch(
-                            &self.openharmony_app,
-                            self.current_window.into_raw() as i64,
-                            motion_event.id,
-                        )
-                        || pointer.is_some_and(|p| {
-                            p.event_type == UIInputEvent::Touch
-                                && p.source_type == UIInputSourceType::Mouse
-                        })
-                    {
-                        trace!(
-                            "Ignoring a mouse-emulated OHOS touch; the mouse callback reports it"
-                        );
-                    } else {
-                        self.input.pen_metadata = pointer.and_then(|p| p.stylus);
-                        self.handle_touch_event(motion_event, app);
-                        self.input.pen_metadata = None;
-                    }
+                    self.handle_touch_event(motion_event, app);
                 }
                 XComponentInputEvent::Mouse(mouse_event) => {
                     self.handle_mouse_event(mouse_event, app);
@@ -616,11 +664,12 @@ impl EventLoop {
                     }
                     if !hovered && self.input.mouse_inside {
                         self.input.mouse_inside = false;
+                        let device_id = self.input.mouse_device_id.take();
                         app.window_event(
                             &self.window_target,
                             self.current_window,
                             event::WindowEvent::PointerLeft {
-                                device_id: None,
+                                device_id,
                                 primary: true,
                                 position: None,
                                 kind: PointerKind::Mouse,
@@ -805,8 +854,6 @@ impl EventLoop {
                     self.update_focus(*focused, app);
                 }
             }
-            // Pointer metadata is consumed before opening an event-loop turn.
-            ArkUiInputEvent::Pointer(_) => (),
             ArkUiInputEvent::Key(key) => {
                 key.response.consume();
                 let state = match key.action {
@@ -861,62 +908,100 @@ impl EventLoop {
                 }
             }
             ArkUiInputEvent::Axis(event) => {
-                let mouse_wheel = event.pointer.tool_type == UIInputToolType::Mouse;
+                let discrete_mouse_wheel = event.scroll_step != 0
+                    || (event.pinch_scale.is_none()
+                        && event.phase.is_none()
+                        && (event.pointer.tool_type == UIInputToolType::Mouse
+                            || (event.pointer.source_type == UIInputSourceType::Mouse
+                                && !matches!(
+                                    event.pointer.tool_type,
+                                    UIInputToolType::Touchpad | UIInputToolType::Finger
+                                ))));
                 // A wheel notch arrives as a complete Down/Move/Up sequence in one
                 // frame. It is a discrete scroll, not a touchpad gesture. In egui,
                 // a gesture End would clear the deltas queued in that same frame.
-                if mouse_wheel && event.pointer.action != UIInputAction::Move {
+                if discrete_mouse_wheel && event.pointer.action != UIInputAction::Move {
                     return;
+                }
+                let phase = if discrete_mouse_wheel {
+                    TouchPhase::Moved
+                } else {
+                    event
+                        .phase
+                        .map(touch_phase_from_gesture)
+                        .unwrap_or_else(|| touch_phase_from_arkui(event.pointer.action))
+                };
+                let device_id = pointer_device_id(&event.pointer);
+                if discrete_mouse_wheel && device_id.is_some() {
+                    self.input.mouse_device_id = device_id;
                 }
                 let position =
                     PhysicalPosition::new(f64::from(event.pointer.x), f64::from(event.pointer.y));
-                self.ensure_mouse_entered(None, position, app);
+                self.ensure_mouse_entered(device_id, position, app);
                 app.window_event(
                     &self.window_target,
                     self.current_window,
                     event::WindowEvent::PointerMoved {
-                        device_id: None,
+                        device_id,
                         position,
                         primary: true,
                         source: PointerSource::Mouse,
                     },
                 );
-                // OHOS wheel values are degrees (15 per notch); touchpads use pixels.
-                // Positive OHOS values scroll down/right, opposite winit's convention.
-                let delta = if mouse_wheel {
-                    MouseScrollDelta::LineDelta(
-                        (-event.delta_x / 15.0) as f32,
-                        (-event.delta_y / 15.0) as f32,
-                    )
-                } else {
-                    MouseScrollDelta::PixelDelta(PhysicalPosition::new(
-                        -event.delta_x,
-                        -event.delta_y,
-                    ))
-                };
-                if event.delta_x != 0.0 || event.delta_y != 0.0 {
-                    self.device_event(app, None, event::DeviceEvent::MouseWheel { delta });
+                if let Some(scale) = event.pinch_scale {
+                    let delta = crate::pointer::axis_pinch_delta(
+                        &mut self.input.axis_pinch_scale,
+                        scale,
+                        phase,
+                    );
+                    app.window_event(
+                        &self.window_target,
+                        self.current_window,
+                        event::WindowEvent::PinchGesture {
+                            device_id,
+                            delta,
+                            phase,
+                        },
+                    );
                 }
-                app.window_event(
-                    &self.window_target,
-                    self.current_window,
-                    event::WindowEvent::MouseWheel {
-                        device_id: None,
-                        delta,
-                        phase: if mouse_wheel {
-                            TouchPhase::Moved
-                        } else {
-                            touch_phase_from_arkui(event.pointer.action)
+                if event.pinch_scale.is_none() || event.delta_x != 0.0 || event.delta_y != 0.0 {
+                    // OHOS wheel values are degrees (15 per notch); touchpads use pixels.
+                    // Positive OHOS values scroll down/right, opposite winit's convention.
+                    let delta = if discrete_mouse_wheel {
+                        MouseScrollDelta::LineDelta(
+                            (-event.delta_x / 15.0) as f32,
+                            (-event.delta_y / 15.0) as f32,
+                        )
+                    } else {
+                        MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+                            -event.delta_x,
+                            -event.delta_y,
+                        ))
+                    };
+                    if event.delta_x != 0.0 || event.delta_y != 0.0 {
+                        self.device_event(app, device_id, event::DeviceEvent::MouseWheel { delta });
+                    }
+                    app.window_event(
+                        &self.window_target,
+                        self.current_window,
+                        event::WindowEvent::MouseWheel {
+                            device_id,
+                            delta,
+                            phase,
+                            source: if discrete_mouse_wheel {
+                                ScrollSource::Wheel
+                            } else {
+                                match event.pointer.tool_type {
+                                    UIInputToolType::Mouse => ScrollSource::Wheel,
+                                    UIInputToolType::Touchpad | UIInputToolType::Finger => {
+                                        ScrollSource::Finger
+                                    }
+                                    _ => ScrollSource::Unknown,
+                                }
+                            },
                         },
-                        source: match event.pointer.tool_type {
-                            UIInputToolType::Mouse => ScrollSource::Wheel,
-                            UIInputToolType::Touchpad | UIInputToolType::Finger => {
-                                ScrollSource::Finger
-                            }
-                            _ => ScrollSource::Unknown,
-                        },
-                    },
-                );
+                    );
+                }
             }
             ArkUiInputEvent::Gesture(GestureEvent::Tap(event)) => {
                 if self.openharmony_app.touch_input_delivery()
@@ -925,14 +1010,17 @@ impl EventLoop {
                     trace!("Ignoring OHOS Tap alongside raw touch delivery");
                     return;
                 }
+                crate::drag_drop::set_pointer(self.current_window, event.pointer.pointer_id);
                 let finger_id = event.pointer.pointer_id.unwrap_or(0);
+                let device_id = pointer_device_id(&event.pointer);
                 self.emit_touch_point(
                     TouchEvent::Down,
                     finger_id,
                     event.pointer.x,
                     event.pointer.y,
                     0.0,
-                    0,
+                    None,
+                    device_id,
                     app,
                 );
                 self.emit_touch_point(
@@ -941,29 +1029,80 @@ impl EventLoop {
                     event.pointer.x,
                     event.pointer.y,
                     0.0,
-                    0,
+                    None,
+                    device_id,
                     app,
                 );
             }
-            ArkUiInputEvent::Gesture(GestureEvent::Pan(event)) => app.window_event(
-                &self.window_target,
-                self.current_window,
-                event::WindowEvent::PanGesture {
-                    device_id: None,
-                    delta: PhysicalPosition::new(event.delta_x, event.delta_y),
-                    phase: touch_phase_from_gesture(event.phase),
-                },
-            ),
+            ArkUiInputEvent::Gesture(GestureEvent::DoubleTap(event)) => {
+                crate::drag_drop::set_pointer(self.current_window, event.pointer.pointer_id);
+                app.window_event(
+                    &self.window_target,
+                    self.current_window,
+                    event::WindowEvent::DoubleTapGesture {
+                        device_id: pointer_device_id(&event.pointer),
+                    },
+                );
+            }
+            ArkUiInputEvent::Gesture(GestureEvent::LongPress(event)) => {
+                crate::drag_drop::set_pointer(self.current_window, event.pointer.pointer_id);
+                app.window_event(
+                    &self.window_target,
+                    self.current_window,
+                    event::WindowEvent::HoldGesture {
+                        device_id: pointer_device_id(&event.pointer),
+                        phase: touch_phase_from_gesture(event.phase),
+                    },
+                );
+            }
+            ArkUiInputEvent::Gesture(GestureEvent::Pan(event)) => {
+                crate::drag_drop::set_pointer(self.current_window, event.pointer.pointer_id);
+                app.window_event(
+                    &self.window_target,
+                    self.current_window,
+                    event::WindowEvent::PanGesture {
+                        device_id: pointer_device_id(&event.pointer),
+                        delta: PhysicalPosition::new(event.delta_x, event.delta_y),
+                        phase: touch_phase_from_gesture(event.phase),
+                    },
+                );
+            }
+            ArkUiInputEvent::Gesture(GestureEvent::Pinch(event)) => {
+                crate::drag_drop::set_pointer(self.current_window, event.pointer.pointer_id);
+                app.window_event(
+                    &self.window_target,
+                    self.current_window,
+                    event::WindowEvent::PinchGesture {
+                        device_id: pointer_device_id(&event.pointer),
+                        delta: f64::from(event.delta_scale),
+                        phase: touch_phase_from_gesture(event.phase),
+                    },
+                );
+            }
+            ArkUiInputEvent::Gesture(GestureEvent::Rotation(event)) => {
+                crate::drag_drop::set_pointer(self.current_window, event.pointer.pointer_id);
+                app.window_event(
+                    &self.window_target,
+                    self.current_window,
+                    event::WindowEvent::RotationGesture {
+                        device_id: pointer_device_id(&event.pointer),
+                        delta: crate::pointer::rotation_delta_degrees(event.delta_angle),
+                        phase: touch_phase_from_gesture(event.phase),
+                    },
+                );
+            }
             ArkUiInputEvent::Gesture(GestureEvent::Swipe(_)) => {
                 // Winit has no swipe event. Ability emits the pan stream for the same gesture,
                 // which preserves its motion without inventing a second synthetic event.
                 trace!("Ignoring an OHOS swipe event after its pan stream");
             }
+            ArkUiInputEvent::Gesture(_) => {}
         }
     }
 
     fn handle_pen_event(
         &mut self,
+        device_id: Option<DeviceId>,
         position: PhysicalPosition<f64>,
         action: UIInputAction,
         kind: event::TabletToolKind,
@@ -977,7 +1116,7 @@ impl EventLoop {
                 &self.window_target,
                 self.current_window,
                 event::WindowEvent::PointerLeft {
-                    device_id: None,
+                    device_id,
                     primary: true,
                     position: Some(position),
                     kind: PointerKind::TabletTool(kind),
@@ -991,7 +1130,7 @@ impl EventLoop {
                 &self.window_target,
                 self.current_window,
                 event::WindowEvent::PointerEntered {
-                    device_id: None,
+                    device_id,
                     primary: true,
                     position,
                     kind: PointerKind::TabletTool(kind),
@@ -1002,7 +1141,7 @@ impl EventLoop {
             &self.window_target,
             self.current_window,
             event::WindowEvent::PointerMoved {
-                device_id: None,
+                device_id,
                 primary: true,
                 position,
                 source: PointerSource::TabletTool {
@@ -1016,7 +1155,7 @@ impl EventLoop {
                 &self.window_target,
                 self.current_window,
                 event::WindowEvent::PointerButton {
-                    device_id: None,
+                    device_id,
                     primary: true,
                     position,
                     state: if action == UIInputAction::Down {
@@ -1038,7 +1177,7 @@ impl EventLoop {
                 &self.window_target,
                 self.current_window,
                 event::WindowEvent::PointerLeft {
-                    device_id: None,
+                    device_id,
                     primary: true,
                     position: Some(position),
                     kind: PointerKind::TabletTool(kind),
@@ -1049,9 +1188,11 @@ impl EventLoop {
 
     fn handle_touch_event(
         &mut self,
-        motion_event: &TouchEventData,
+        motion_event: &TouchInputData,
         app: &mut dyn ApplicationHandler,
     ) {
+        crate::drag_drop::set_pointer(self.current_window, Some(motion_event.id));
+        let device_id = Some(DeviceId::from_raw(motion_event.device_id));
         match motion_event.event_type {
             TouchEvent::Move | TouchEvent::Cancel => {
                 if motion_event.touch_points.is_empty() {
@@ -1061,12 +1202,13 @@ impl EventLoop {
                         motion_event.x,
                         motion_event.y,
                         motion_event.force,
-                        motion_event.device_id,
+                        motion_event.stylus,
+                        device_id,
                         app,
                     );
                 } else {
                     for point in &motion_event.touch_points {
-                        self.emit_touch_data(motion_event, point, app);
+                        self.emit_touch_data(motion_event, point, device_id, app);
                     }
                 }
             }
@@ -1076,7 +1218,7 @@ impl EventLoop {
                     .iter()
                     .find(|point| point.id == motion_event.id)
                 {
-                    self.emit_touch_data(motion_event, point, app);
+                    self.emit_touch_data(motion_event, point, device_id, app);
                 } else {
                     self.emit_touch_point(
                         motion_event.event_type,
@@ -1084,7 +1226,8 @@ impl EventLoop {
                         motion_event.x,
                         motion_event.y,
                         motion_event.force,
-                        motion_event.device_id,
+                        motion_event.stylus,
+                        device_id,
                         app,
                     );
                 }
@@ -1095,12 +1238,15 @@ impl EventLoop {
 
     fn emit_touch_data(
         &mut self,
-        event: &TouchEventData,
+        event: &TouchInputData,
         point: &TouchPointData,
+        device_id: Option<DeviceId>,
         app: &mut dyn ApplicationHandler,
     ) {
         use event::TabletToolKind;
         use openharmony_ability::xcomponent::TouchPointTool;
+        crate::drag_drop::set_pointer(self.current_window, Some(point.id));
+        let stylus = event.stylus.filter(|_| point.id == event.id);
         let kind = match point.event_tool_type {
             TouchPointTool::Pen => Some(TabletToolKind::Pen),
             TouchPointTool::Rubber => Some(TabletToolKind::Eraser),
@@ -1108,21 +1254,19 @@ impl EventLoop {
             TouchPointTool::Pencil => Some(TabletToolKind::Pencil),
             TouchPointTool::Airbrush => Some(TabletToolKind::Airbrush),
             TouchPointTool::Lens => Some(TabletToolKind::Lens),
-            TouchPointTool::Unknown | TouchPointTool::Finger | TouchPointTool::Mouse => {
-                self.input.pen_metadata.map(|_| TabletToolKind::Pen)
-            }
+            TouchPointTool::Unknown => stylus.map(|_| TabletToolKind::Pen),
+            TouchPointTool::Finger | TouchPointTool::Mouse => None,
         };
         if let Some(kind) = kind {
-            let mut data = self
-                .input
-                .pen_metadata
-                .map(crate::stylus::tablet_data)
-                .unwrap_or_default();
-            data.force = point
-                .force
-                .is_finite()
-                .then(|| Force::Normalized(normalized_force(point.force)));
-            if let Some((x, y)) = point.tilt_x.zip(point.tilt_y) {
+            let mut data = stylus.map(crate::stylus::tablet_data).unwrap_or_default();
+            if point.force.is_finite() {
+                data.force = Some(Force::Normalized(normalized_force(point.force)));
+            }
+            if let Some((x, y)) = point
+                .tilt_x
+                .zip(point.tilt_y)
+                .filter(|(x, y)| x.is_finite() && y.is_finite())
+            {
                 data.tilt = Some(event::TabletToolTilt {
                     x: x.round().clamp(-90.0, 90.0) as i8,
                     y: y.round().clamp(-90.0, 90.0) as i8,
@@ -1135,6 +1279,7 @@ impl EventLoop {
                 _ => UIInputAction::Move,
             };
             self.handle_pen_event(
+                device_id,
                 PhysicalPosition::new(f64::from(point.x), f64::from(point.y)),
                 action,
                 kind,
@@ -1149,7 +1294,8 @@ impl EventLoop {
             point.x,
             point.y,
             point.force,
-            event.device_id,
+            None,
+            device_id,
             app,
         );
     }
@@ -1162,10 +1308,12 @@ impl EventLoop {
         x: f32,
         y: f32,
         raw_force: f32,
-        raw_device_id: i64,
+        stylus: Option<openharmony_ability::StylusInputData>,
+        device_id: Option<DeviceId>,
         app: &mut dyn ApplicationHandler,
     ) {
-        if let Some(pen) = self.input.pen_metadata {
+        crate::drag_drop::set_pointer(self.current_window, Some(raw_finger_id));
+        if let Some(pen) = stylus {
             let action = match action {
                 TouchEvent::Down => UIInputAction::Down,
                 TouchEvent::Up => UIInputAction::Up,
@@ -1173,6 +1321,7 @@ impl EventLoop {
                 _ => UIInputAction::Move,
             };
             self.handle_pen_event(
+                device_id,
                 PhysicalPosition::new(f64::from(x), f64::from(y)),
                 action,
                 event::TabletToolKind::Pen,
@@ -1190,7 +1339,6 @@ impl EventLoop {
                 action == TouchEvent::Up,
             );
         }
-        let device_id = Some(DeviceId::from_raw(raw_device_id));
         let position = PhysicalPosition::new(x as f64, y as f64);
         let force = Some(Force::Normalized(normalized_force(raw_force)));
         let kind = PointerKind::Touch(finger_id);
@@ -1275,15 +1423,39 @@ impl EventLoop {
         }
     }
 
+    fn current_window_state(&self) -> Option<Arc<SharedWindowState>> {
+        if self.current_window == GLOBAL_WINDOW {
+            Some(self.window_target.shared.clone())
+        } else {
+            self.window_target
+                .windows
+                .lock()
+                .unwrap()
+                .get(&self.current_window)
+                .cloned()
+        }
+    }
+
     fn cancel_window_drag(&self) {
-        self.window_target.shared.lock().dragging = None;
-        self.window_target.shared.geometry.cancel();
+        let Some(shared) = self.current_window_state() else {
+            return;
+        };
+        {
+            let mut state = shared.lock();
+            state.dragging = None;
+            state.move_request.cancel();
+        }
+        shared.geometry.cancel();
     }
 
     fn update_window_drag(&self, position: PhysicalPosition<f64>, released: bool) {
-        let mut state = self.window_target.shared.lock();
+        let Some(shared) = self.current_window_state() else {
+            return;
+        };
+        let mut state = shared.lock();
         state.pointer_position = position;
         let Some(drag) = state.dragging else {
+            state.move_request.cancel();
             return;
         };
         let screen = PhysicalPosition::new(
@@ -1292,6 +1464,32 @@ impl EventLoop {
         );
         let dx = (screen.x - drag.pointer.x) as i32;
         let dy = (screen.y - drag.pointer.y) as i32;
+        if drag.direction.is_none() {
+            if openharmony_ability::sdk_api_version() >= 14 && !state.move_request.is_pending() {
+                state.dragging = None;
+                return;
+            }
+            if state.maximized || state.fullscreen.is_some() {
+                if released {
+                    state.move_request.cancel();
+                    state.dragging = None;
+                }
+                return;
+            }
+        }
+        if dx != 0 || dy != 0 {
+            if let Some(d) = state.dragging.as_mut() {
+                d.moved = true;
+            }
+        }
+        let moved = drag.moved || dx != 0 || dy != 0;
+        if !moved {
+            if released {
+                state.move_request.cancel();
+                state.dragging = None;
+            }
+            return;
+        }
         let mut origin = drag.position;
         let mut size = drag.size;
         let resize = drag.direction;
@@ -1341,7 +1539,7 @@ impl EventLoop {
             origin.y += dy;
         }
         drop(state);
-        self.window_target.shared.submit_geometry(
+        shared.submit_geometry(
             &self.openharmony_app,
             self.current_window,
             GeometryTarget {
@@ -1351,41 +1549,76 @@ impl EventLoop {
         );
         if released {
             // Keep the last target even when an earlier move is still in flight.
-            self.window_target.shared.lock().dragging = None;
+            let mut state = shared.lock();
+            state.dragging = None;
+            state.move_request.cancel();
         }
     }
 
     fn handle_mouse_event(
         &mut self,
-        mouse_event: &MouseEventData,
+        mouse_event: &MouseInputData,
         app: &mut dyn ApplicationHandler,
     ) {
-        let device_id = Some(DeviceId::from_raw(0));
+        crate::drag_drop::set_pointer(self.current_window, mouse_event.pointer_id);
+        let matched_device_id = crate::pointer::device_id(mouse_event.device_id);
+        if matched_device_id.is_some() {
+            self.input.mouse_device_id = matched_device_id;
+        }
+        let device_id = matched_device_id.or(self.input.mouse_device_id);
         let position = PhysicalPosition::new(mouse_event.x as f64, mouse_event.y as f64);
-        if mouse_event.action == OhosMouseAction::Cancel {
-            self.cancel_window_drag();
-        } else {
-            self.update_window_drag(position, mouse_event.action == OhosMouseAction::Release);
-        }
-
-        match mouse_event.action {
-            OhosMouseAction::Press | OhosMouseAction::Release | OhosMouseAction::Move => {
-                self.ensure_mouse_entered(device_id, position, app);
+        if mouse_event.action == OhosMouseAction::Move && mouse_event.buttons_pressed == Some(false)
+        {
+            if let Some(shared) = self.current_window_state() {
+                shared.lock().pointer_position = position;
             }
-            _ => {}
+            if self.input.pressed_fingers.is_empty()
+                && (!self.input.pressed_mouse_buttons.is_empty()
+                    || self
+                        .current_window_state()
+                        .is_some_and(|shared| shared.lock().dragging.is_some()))
+            {
+                self.cancel_window_drag();
+            }
+            self.ensure_mouse_entered(device_id, position, app);
+            for button in std::mem::take(&mut self.input.pressed_mouse_buttons) {
+                self.mouse_button(app, button, ElementState::Released, position, device_id);
+            }
+        } else {
+            if mouse_event.action == OhosMouseAction::Cancel {
+                if self.input.pressed_fingers.is_empty() {
+                    self.cancel_window_drag();
+                }
+            } else if self.input.pressed_fingers.is_empty() {
+                self.update_window_drag(position, mouse_event.action == OhosMouseAction::Release);
+            } else if let Some(shared) = self.current_window_state() {
+                shared.lock().pointer_position = position;
+            }
+
+            match mouse_event.action {
+                OhosMouseAction::Press | OhosMouseAction::Release | OhosMouseAction::Move => {
+                    self.ensure_mouse_entered(device_id, position, app);
+                }
+                _ => {}
+            }
         }
 
         match mouse_event.action {
-            OhosMouseAction::Move => app.window_event(
-                &self.window_target,
-                self.current_window,
-                event::WindowEvent::PointerMoved {
-                    device_id,
-                    position,
-                    primary: true,
-                    source: PointerSource::Mouse,
-                },
-            ),
+            OhosMouseAction::Move => {
+                if let Some((raw_dev, motion)) = mouse_motion(mouse_event) {
+                    self.device_event(app, raw_dev.or(device_id), motion);
+                }
+                app.window_event(
+                    &self.window_target,
+                    self.current_window,
+                    event::WindowEvent::PointerMoved {
+                        device_id,
+                        position,
+                        primary: true,
+                        source: PointerSource::Mouse,
+                    },
+                );
+            }
             OhosMouseAction::Press | OhosMouseAction::Release => {
                 let button = mouse_event.button;
                 let buttons = &mut self.input.pressed_mouse_buttons;
@@ -1626,6 +1859,24 @@ impl EventLoop {
             self.input.num_lock,
         );
         let text = keycodes::resolve_key_text(&logical_key, state, self.input.modifiers, unicode);
+        if state.is_pressed() {
+            if let Some(slot) = self
+                .input
+                .delivered_keys
+                .iter_mut()
+                .find(|(code, _)| *code == keycode)
+            {
+                slot.1 = logical_key.clone();
+            } else {
+                self.input
+                    .delivered_keys
+                    .push((keycode, logical_key.clone()));
+            }
+        } else {
+            self.input
+                .delivered_keys
+                .retain(|(code, _)| *code != keycode);
+        }
         app.window_event(
             &self.window_target,
             self.current_window,
@@ -1724,19 +1975,28 @@ impl EventLoop {
         let Some(shared) = shared else {
             return;
         };
-        {
+        let dropped_tasks = {
             let mut state = shared.lock();
             if state.lifecycle.closed {
                 return;
             }
             state.lifecycle.closed = true;
+            state.deferred_dropped = false;
+            let dropped_tasks = state.deferred_tasks.take();
             state.lifecycle.surface_available = false;
             state.dragging = None;
+            state.move_request.cancel();
             shared.sync_active(&state);
-        }
+            dropped_tasks
+        };
+        drop(dropped_tasks);
         shared.frame.detach_surface();
         self.window_target.close_handlers.borrow_mut().remove(&id);
-        self.window_target.drag_drop.lock().unwrap().finish(id);
+        self.window_target
+            .drag_drop
+            .lock()
+            .unwrap()
+            .discard_window(id);
         shared.geometry.cancel();
         crate::drag_drop::cancel_outgoing(Some(id));
         self.clear_window_input(id);
@@ -1751,8 +2011,13 @@ impl EventLoop {
         }
         let id = {
             let id = match &event {
-                MainEvent::WindowResize { window_id, .. }
+                MainEvent::WindowDestroy { window_id }
+                | MainEvent::WindowResize { window_id, .. }
+                | MainEvent::GainedFocus { window_id }
+                | MainEvent::LostFocus { window_id }
                 | MainEvent::WindowFocusChanged { window_id, .. }
+                | MainEvent::WindowCloseRequested { window_id }
+                | MainEvent::WindowStatusChanged { window_id, .. }
                 | MainEvent::TextInputReadyChanged { window_id, .. }
                 | MainEvent::SubWindowInput { window_id, .. }
                 | MainEvent::SubWindowRedraw { window_id, .. } => *window_id,
@@ -1782,26 +2047,6 @@ impl EventLoop {
             }
             self.current_window = id;
             self.window_target.shared = shared;
-        }
-
-        let mut motion = None;
-        if let MainEvent::Input(InputEvent::ArkUi(ArkUiInputEvent::Pointer(pointer)))
-        | MainEvent::SubWindowInput {
-            event: InputEvent::ArkUi(ArkUiInputEvent::Pointer(pointer)),
-            ..
-        } = &event
-        {
-            if id == self.current_window
-                && self.window_target.owns(id)
-                && self.window_target.windows.lock().unwrap().contains_key(&id)
-            {
-                self.input.last_pointer = Some(*pointer);
-                crate::drag_drop::set_pointer(id, pointer.pointer_id);
-                motion = crate::mouse::take(&self.openharmony_app, id.into_raw() as i64, pointer);
-            }
-            if motion.is_none() || self.window_target.device_events.get() == DeviceEvents::Never {
-                return;
-            }
         }
 
         let user_turn = matches!(&event, MainEvent::UserEvent);
@@ -1857,56 +2102,17 @@ impl EventLoop {
                 }
             }
         }
+        let deferred_dropped: Vec<WindowId> = self
+            .registered_windows()
+            .into_iter()
+            .filter_map(|(id, shared)| {
+                (id != GLOBAL_WINDOW && shared.lock().deferred_dropped).then_some(id)
+            })
+            .collect();
+        for id in deferred_dropped {
+            self.close_window(id, app);
+        }
 
-        for (id, status) in openharmony_ability::drain_pending_window_status() {
-            // WindowStatusType also reports floating (4) and split screen (5).
-            if !(1..=5).contains(&status) {
-                warn!("Ignoring invalid OHOS window status: {status}");
-                continue;
-            }
-            let id = WindowId::from_raw(id as usize);
-            let shared = self.window_target.windows.lock().unwrap().get(&id).cloned();
-            if let Some(shared) = shared {
-                let (changed, occluded, restored) = {
-                    let mut state = shared.lock();
-                    let old_occluded = state.occluded();
-                    let was_minimized = state.minimized;
-                    state.minimized = status == 3;
-                    state.maximized = status == 2;
-                    if status == 1 {
-                        state.fullscreen.get_or_insert(Fullscreen::Borderless(None));
-                    } else {
-                        state.fullscreen = None;
-                    }
-                    shared.sync_active(&state);
-                    let occluded = state.occluded();
-                    let restored = was_minimized && !state.minimized;
-                    (old_occluded != occluded, occluded, restored)
-                };
-                if changed && self.window_target.owns(id) {
-                    app.window_event(
-                        &self.window_target,
-                        id,
-                        event::WindowEvent::Occluded(occluded),
-                    );
-                }
-                if restored {
-                    shared.request_redraw();
-                }
-            }
-        }
-        for id in openharmony_ability::drain_pending_window_closes() {
-            let id = WindowId::from_raw(id as usize);
-            if id == GLOBAL_WINDOW {
-                if self.window_target.owns(id)
-                    && self.window_target.windows.lock().unwrap().contains_key(&id)
-                {
-                    app.window_event(&self.window_target, id, event::WindowEvent::CloseRequested);
-                }
-            } else {
-                self.close_window(id, app);
-            }
-        }
         let registered = self.window_target.windows.lock().unwrap().contains_key(&id);
         if registered
             || matches!(
@@ -1919,17 +2125,14 @@ impl EventLoop {
                     | MainEvent::LowMemory
                     | MainEvent::UserEvent
                     | MainEvent::NewWant { .. }
+                    | MainEvent::PrepareToTerminate { .. }
                     | MainEvent::Pause
                     | MainEvent::Create
                     | MainEvent::WindowCreate
                     | MainEvent::SaveState(_)
             )
         {
-            if let Some((device, event)) = motion {
-                self.device_event(app, Some(device), event);
-            } else {
-                self.handle_main_event(event, app);
-            }
+            self.handle_main_event(event, app);
         }
         if user_turn {
             for (id, shared) in self.registered_windows() {
@@ -1957,19 +2160,53 @@ impl EventLoop {
         if proxy_wake_up {
             app.proxy_wake_up(&self.window_target);
         }
-        let transfers = self.window_target.drag_drop.lock().unwrap().drain();
-        for (id, event) in transfers {
-            if self.window_target.windows.lock().unwrap().contains_key(&id) {
+        while let Some((id, event)) = {
+            let mut drag_drop = self.window_target.drag_drop.lock().unwrap();
+            drag_drop.pop_pending()
+        } {
+            let alive = self
+                .window_target
+                .windows
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .is_some_and(|shared| {
+                    self.window_target.owns(id) && !shared.lock().lifecycle.dropped_by_app
+                });
+            if alive {
                 app.window_event(&self.window_target, id, event);
             }
         }
         if let Some((id, event)) = crate::drag_drop::drain_outgoing() {
-            if self.window_target.windows.lock().unwrap().contains_key(&id) {
+            let alive = self
+                .window_target
+                .windows
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .is_some_and(|shared| {
+                    self.window_target.owns(id) && !shared.lock().lifecycle.dropped_by_app
+                });
+            if alive {
                 app.window_event(&self.window_target, id, event);
             }
         }
         if crate::events::take_pending() {
             self.request_window_redraw(GLOBAL_WINDOW);
+        }
+        for (id, shared) in self.registered_windows() {
+            let fallback = {
+                let mut state = shared.lock();
+                (std::mem::take(&mut state.display_dirty)
+                    && !state.lifecycle.closed
+                    && !state.lifecycle.dropped_by_app)
+                    .then_some(state.display_id)
+            };
+            if let Some(fallback) = fallback {
+                self.update_display(id, &shared, fallback, app);
+            }
         }
         let windows = self.registered_windows();
         if !self.window_target.exiting() {
@@ -2148,11 +2385,64 @@ impl EventLoop {
                     self.window_target.shared.request_redraw();
                 }
             }
-            MainEvent::AvoidAreaChange(_) => self.request_window_redraw(self.current_window),
+            MainEvent::AvoidAreaChange(info) => {
+                self.request_window_redraw(WindowId::from_raw(info.window_id as usize))
+            }
             MainEvent::KeyboardEvent(_) => self.request_window_redraw(GLOBAL_WINDOW),
             MainEvent::WindowFocusChanged { focused, .. } => self.update_focus(focused, app),
-            MainEvent::GainedFocus => self.update_focus(true, app),
-            MainEvent::LostFocus => self.update_focus(false, app),
+            MainEvent::GainedFocus { .. } => self.update_focus(true, app),
+            MainEvent::LostFocus { .. } => self.update_focus(false, app),
+            MainEvent::WindowCloseRequested { window_id } => {
+                let id = WindowId::from_raw(window_id as usize);
+                if id == GLOBAL_WINDOW {
+                    if self.window_target.owns(id) {
+                        app.window_event(
+                            &self.window_target,
+                            id,
+                            event::WindowEvent::CloseRequested,
+                        );
+                    }
+                } else {
+                    self.close_window(id, app);
+                }
+            }
+            MainEvent::WindowStatusChanged { window_id, status } => {
+                // WindowStatusType also reports floating (4) and split screen (5).
+                if !(1..=5).contains(&status) {
+                    warn!("Ignoring invalid OHOS window status: {status}");
+                } else {
+                    let id = WindowId::from_raw(window_id as usize);
+                    let shared = self.window_target.windows.lock().unwrap().get(&id).cloned();
+                    if let Some(shared) = shared {
+                        let (changed, occluded, restored) = {
+                            let mut state = shared.lock();
+                            let old_occluded = state.occluded();
+                            let was_minimized = state.minimized;
+                            state.minimized = status == 3;
+                            state.maximized = status == 2;
+                            if status == 1 {
+                                state.fullscreen.get_or_insert(Fullscreen::Borderless(None));
+                            } else {
+                                state.fullscreen = None;
+                            }
+                            shared.sync_active(&state);
+                            let occluded = state.occluded();
+                            let restored = was_minimized && !state.minimized;
+                            (old_occluded != occluded, occluded, restored)
+                        };
+                        if changed && self.window_target.owns(id) {
+                            app.window_event(
+                                &self.window_target,
+                                id,
+                                event::WindowEvent::Occluded(occluded),
+                            );
+                        }
+                        if restored {
+                            shared.request_redraw();
+                        }
+                    }
+                }
+            }
             MainEvent::ConfigChanged(configuration) => {
                 self.update_configuration(&configuration, app)
             }
@@ -2165,15 +2455,57 @@ impl EventLoop {
             MainEvent::Pause => trace!("OHOS Ability paused"),
             MainEvent::Stop => {
                 self.update_visibility(false, app);
-                self.suspend(app);
+                let has_visible_window = self.registered_windows().iter().any(|(id, shared)| {
+                    if !self.window_target.owns(*id) {
+                        return false;
+                    }
+                    let state = shared.lock();
+                    !state.lifecycle.closed && !state.lifecycle.dropped_by_app && !state.occluded()
+                });
+                if !has_visible_window {
+                    self.suspend(app);
+                }
             }
-            MainEvent::WindowDestroy => {
-                if self.window_target.owns(GLOBAL_WINDOW) {
+            MainEvent::WindowDestroy { window_id } => {
+                let id = WindowId::from_raw(window_id as usize);
+                if id == GLOBAL_WINDOW {
+                    if self.window_target.owns(GLOBAL_WINDOW) {
+                        app.window_event(
+                            &self.window_target,
+                            GLOBAL_WINDOW,
+                            event::WindowEvent::CloseRequested,
+                        );
+                    }
+                } else {
+                    self.close_window(id, app);
+                }
+            }
+            MainEvent::PrepareToTerminate { answer } => {
+                let has_root = self.window_target.owns(GLOBAL_WINDOW)
+                    && self
+                        .window_target
+                        .windows
+                        .lock()
+                        .unwrap()
+                        .contains_key(&GLOBAL_WINDOW);
+                if has_root {
                     app.window_event(
                         &self.window_target,
                         GLOBAL_WINDOW,
                         event::WindowEvent::CloseRequested,
                     );
+                }
+                let has_live_windows =
+                    self.window_target
+                        .windows
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(&id, shared)| {
+                            self.window_target.owns(id) && !shared.lock().lifecycle.dropped_by_app
+                        });
+                if !self.window_target.exiting() && (has_root || has_live_windows) {
+                    answer.prevent();
                 }
             }
             MainEvent::Destroy => self.window_target.exit(),
@@ -2217,12 +2549,17 @@ impl EventLoop {
                     let lost = std::mem::take(&mut state.lifecycle.surface_available);
                     state.surface_size = PhysicalSize::new(0, 0);
                     state.dragging = None;
+                    state.move_request.cancel();
                     shared.sync_active(&state);
                     (lost, state.lifecycle.dropped_by_app)
                 };
                 shared.geometry.cancel();
                 crate::drag_drop::cancel_outgoing(Some(id));
-                self.window_target.drag_drop.lock().unwrap().finish(id);
+                self.window_target
+                    .drag_drop
+                    .lock()
+                    .unwrap()
+                    .discard_window(id);
                 self.clear_window_input(id);
                 if dropped {
                     self.close_window(id, app);
@@ -2330,7 +2667,6 @@ impl EventLoop {
     }
 
     fn synchronize_window_state(&self) {
-        crate::mouse::attach(&self.openharmony_app, self.current_window.into_raw() as i64);
         let content_rect = self
             .openharmony_app
             .content_rect_for(self.current_window.into_raw() as i64);
@@ -2367,11 +2703,16 @@ impl EventLoop {
         let mut windows = self.registered_windows();
         windows.sort_by_key(|(id, _)| (*id == GLOBAL_WINDOW, id.into_raw()));
         for (id, shared) in windows {
-            let mut state = shared.lock();
-            let notify = !state.lifecycle.closed
-                && (self.window_target.owns(id) || state.lifecycle.dropped_by_app);
-            state.lifecycle.closed = true;
-            drop(state);
+            let (notify, dropped_tasks) = {
+                let mut state = shared.lock();
+                let notify = !state.lifecycle.closed
+                    && (self.window_target.owns(id) || state.lifecycle.dropped_by_app);
+                state.lifecycle.closed = true;
+                state.deferred_dropped = false;
+                let dropped_tasks = state.deferred_tasks.take();
+                (notify, dropped_tasks)
+            };
+            drop(dropped_tasks);
             if notify {
                 app.window_event(&self.window_target, id, event::WindowEvent::Destroyed);
             }
@@ -2399,6 +2740,7 @@ impl EventLoop {
             state.lifecycle.surface_available = false;
             state.surface_size = PhysicalSize::new(0, 0);
             state.dragging = None;
+            state.move_request.cancel();
             shared.sync_active(&state);
             shared.geometry.cancel();
             drop(state);
@@ -2487,16 +2829,12 @@ impl EventLoop {
         }
         changes.sort_by_key(|(_, focused, _, _)| *focused);
         for (id, focused, changed, emit) in changes {
-            if emit {
-                app.window_event(
-                    &self.window_target,
-                    id,
-                    event::WindowEvent::Focused(focused),
-                );
-            }
-            let shared = self.window_target.windows.lock().unwrap().get(&id).cloned();
             let window_id = id.into_raw() as i64;
             if focused {
+                if emit {
+                    app.window_event(&self.window_target, id, event::WindowEvent::Focused(true));
+                }
+                let shared = self.window_target.windows.lock().unwrap().get(&id).cloned();
                 let should_attach = shared
                     .as_ref()
                     .map(|shared| {
@@ -2512,7 +2850,57 @@ impl EventLoop {
                     }
                 }
             } else {
+                let release = {
+                    let input = if id == self.current_window {
+                        Some(&mut self.input)
+                    } else {
+                        self.input_states.get_mut(&id)
+                    };
+                    input.map(|input| {
+                        input.pressed_keys.clear();
+                        let delivered = std::mem::take(&mut input.delivered_keys);
+                        input.axis_pinch_scale = None;
+                        let had_modifiers =
+                            !input.modifiers.is_empty() || !input.modifier_keys.is_empty();
+                        input.modifiers = ModifiersState::empty();
+                        input.modifier_keys = ModifiersKeys::empty();
+                        (delivered, had_modifiers)
+                    })
+                };
+                if emit && self.window_target.owns(id) {
+                    if let Some((delivered, had_modifiers)) = release {
+                        for (keycode, logical_key) in delivered {
+                            app.window_event(
+                                &self.window_target,
+                                id,
+                                event::WindowEvent::KeyboardInput {
+                                    device_id: None,
+                                    event: event::KeyEvent {
+                                        state: ElementState::Released,
+                                        physical_key: keycodes::to_physical_key(keycode),
+                                        logical_key,
+                                        location: keycodes::to_location(keycode),
+                                        repeat: false,
+                                        text: None,
+                                        text_with_all_modifiers: None,
+                                        key_without_modifiers: keycodes::to_logical(keycode),
+                                    },
+                                    is_synthetic: true,
+                                },
+                            );
+                        }
+                        if had_modifiers {
+                            app.window_event(
+                                &self.window_target,
+                                id,
+                                event::WindowEvent::ModifiersChanged(Modifiers::default()),
+                            );
+                        }
+                    }
+                    app.window_event(&self.window_target, id, event::WindowEvent::Focused(false));
+                }
                 if changed {
+                    let shared = self.window_target.windows.lock().unwrap().get(&id).cloned();
                     if let Some(shared) = shared.as_ref() {
                         let mut state = shared.lock();
                         if state.ime_capabilities.is_some() {
@@ -2520,23 +2908,6 @@ impl EventLoop {
                         }
                     }
                     self.openharmony_app.hide_keyboard_for(window_id);
-                }
-                let input = if id == self.current_window {
-                    Some(&mut self.input)
-                } else {
-                    self.input_states.get_mut(&id)
-                };
-                if let Some(input) = input {
-                    input.pressed_keys.clear();
-                    if !input.modifiers.is_empty() || !input.modifier_keys.is_empty() {
-                        input.modifiers = ModifiersState::empty();
-                        input.modifier_keys = ModifiersKeys::empty();
-                        app.window_event(
-                            &self.window_target,
-                            id,
-                            event::WindowEvent::ModifiersChanged(Modifiers::default()),
-                        );
-                    }
                 }
             }
         }
@@ -2547,6 +2918,9 @@ impl EventLoop {
         for (id, shared) in self.registered_windows() {
             let (changed, occluded) = {
                 let mut state = shared.lock();
+                if id != GLOBAL_WINDOW && state.independent {
+                    continue;
+                }
                 let old = state.occluded();
                 state.visible = visible;
                 shared.sync_active(&state);
@@ -2599,7 +2973,7 @@ impl EventLoop {
     fn update_display(
         &self,
         id: WindowId,
-        shared: &SharedWindowState,
+        shared: &Arc<SharedWindowState>,
         fallback: Option<u64>,
         app: &mut dyn ApplicationHandler,
     ) {
@@ -2809,7 +3183,7 @@ pub struct ActiveEventLoop {
     event_loop_proxy: Arc<EventLoopProxy>,
     shared: Arc<SharedWindowState>,
     windows: Mutex<HashMap<WindowId, Arc<SharedWindowState>>>,
-    drag_drop: Mutex<crate::drag_drop::DragDrop>,
+    drag_drop: Arc<Mutex<crate::drag_drop::DragDrop>>,
     device_events: Cell<DeviceEvents>,
     clipboard: RefCell<Option<crate::clipboard::Offer>>,
     root_claimed: Arc<AtomicBool>,
@@ -2829,7 +3203,6 @@ impl RootActiveEventLoop for ActiveEventLoop {
         actions: &[winit_core::event_loop::DndAction],
         icon: Option<winit_core::event_loop::DragIcon>,
     ) -> Result<DataTransferId, TransferError> {
-        use winit_core::data_transfer::TypeHint;
         if !actions.iter().any(|action| {
             matches!(
                 action,
@@ -2837,13 +3210,12 @@ impl RootActiveEventLoop for ActiveEventLoop {
             )
         }) {
             return Err(TransferError::NotSupported(NotSupportedError::new(
-                "OHOS file drags support Copy or Move",
+                "OHOS drags support Copy or Move",
             )));
         }
-        let files = send_data
-            .data_for_type(&TypeHint::UriList)
-            .ok_or(NotSupportedError::new("OHOS file drags require a URI list"))?;
-        let uris = crate::transfer::file_uris(files)?;
+        let encoded = crate::transfer::encode_outgoing_drag_with(&*send_data, |uri| {
+            crate::drag_drop::file_path(uri).is_some_and(|p| p.is_dir())
+        })?;
         let preview = icon
             .map(|icon| {
                 let image = icon.icon.cast_ref::<winit_core::icon::RgbaIcon>().ok_or(
@@ -2862,10 +3234,40 @@ impl RootActiveEventLoop for ActiveEventLoop {
                 Ok::<_, TransferError>(preview)
             })
             .transpose()?;
-        crate::drag_drop::start_file_drag_with_options(
+        let records = encoded
+            .into_iter()
+            .map(|entries| {
+                openharmony_ability::DragRecord::new(
+                    entries
+                        .into_iter()
+                        .map(|entry| match entry {
+                            crate::transfer::OutgoingEntry::FileUri { uri, directory } => {
+                                openharmony_ability::DragEntry::FileUri { uri, directory }
+                            }
+                            crate::transfer::OutgoingEntry::Hyperlink(url) => {
+                                openharmony_ability::DragEntry::Hyperlink {
+                                    url,
+                                    description: String::new(),
+                                }
+                            }
+                            crate::transfer::OutgoingEntry::PlainText(text) => {
+                                openharmony_ability::DragEntry::PlainText(text)
+                            }
+                            crate::transfer::OutgoingEntry::Html(html) => {
+                                openharmony_ability::DragEntry::Html(html)
+                            }
+                            crate::transfer::OutgoingEntry::Bytes { mime, data } => {
+                                openharmony_ability::DragEntry::Bytes { format: mime, data }
+                            }
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        crate::drag_drop::start_drag_with_options(
             &self.app,
             source,
-            uris,
+            records,
             actions.to_vec(),
             preview,
         )
@@ -3049,7 +3451,31 @@ impl rwh_06::HasDisplayHandle for OwnedDisplayHandle {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct PlatformSpecificWindowAttributes;
+pub struct PlatformSpecificWindowAttributes {
+    pub(crate) independent: Option<bool>,
+    pub(crate) background_color: Option<u32>,
+}
+
+impl PlatformSpecificWindowAttributes {
+    /// Overrides whether a non-root top-level `WindowType::Window` requests an independent
+    /// OS-level `UIAbility` window (`NativeWindowAbility`) instead of a `WindowStage` sub-window.
+    ///
+    /// By default (`None`), non-modal parentless `WindowType::Window` windows automatically
+    /// request an independent desktop window in PC/`2in1` mode and fall back to a `WindowStage`
+    /// sub-window in Phone mode. Pass `false` to explicitly request an owned child sub-window in
+    /// PC mode; pass `true` to require an independent top-level window (rejecting modal,
+    /// parented, or non-`WindowType::Window` attributes with
+    /// [`CreateWindowError::InvalidAttribute`]).
+    pub fn with_independent(mut self, independent: bool) -> Self {
+        self.independent = Some(independent);
+        self
+    }
+
+    pub fn with_background_color(mut self, color: Option<u32>) -> Self {
+        self.background_color = color;
+        self
+    }
+}
 
 impl window::PlatformWindowAttributes for PlatformSpecificWindowAttributes {
     fn box_clone(&self) -> Box<dyn window::PlatformWindowAttributes> {
@@ -3068,11 +3494,13 @@ impl fmt::Debug for Window {
 pub struct Window {
     window_type: WindowType,
     app: OpenHarmonyApp,
+    main_wake: Arc<crate::main_wake::MainWake>,
     // WindowHandle borrows this Window, while the renderer may detach sooner.
     borrowed_windows: Mutex<Vec<ohos_native_window_binding::NativeWindow>>,
     shared: Arc<SharedWindowState>,
     id: WindowId,
     root_claimed: Arc<AtomicBool>,
+    drag_drop: Arc<Mutex<crate::drag_drop::DragDrop>>,
 }
 
 impl Window {
@@ -3080,25 +3508,54 @@ impl Window {
         el: &ActiveEventLoop,
         mut attrs: window::WindowAttributes,
     ) -> Result<Self, CreateWindowError> {
-        let parent = match attrs.parent_window() {
-            Some(rwh_06::RawWindowHandle::OhosNdk(handle))
-                if el.owns(GLOBAL_WINDOW)
-                    && el
-                        .app
-                        .native_window_for(0)
-                        .is_some_and(|root| root.raw() == handle.native_window.as_ptr()) =>
-            {
-                el.windows.lock().unwrap().get(&GLOBAL_WINDOW).cloned()
+        let (parent_id, parent) = match attrs.parent_window() {
+            Some(rwh_06::RawWindowHandle::OhosNdk(handle)) => {
+                let found = el
+                    .windows
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(wid, _)| {
+                        el.app
+                            .native_window_for(wid.into_raw() as i64)
+                            .is_some_and(|nw| nw.raw() == handle.native_window.as_ptr())
+                    })
+                    .map(|(wid, shared)| (*wid, shared.clone()));
+                match found {
+                    Some((wid, shared)) => (Some(wid.into_raw() as i64), Some(shared)),
+                    None => {
+                        return Err(CreateWindowError::InvalidAttribute(
+                            winit_core::error::InvalidInput::new(
+                                "Expected an active OHOS window from this event loop as parent",
+                            ),
+                        ))
+                    }
+                }
             }
             Some(_) => {
                 return Err(CreateWindowError::InvalidAttribute(
                     winit_core::error::InvalidInput::new(
-                        "Expected the current OHOS main window as parent",
+                        "Expected an OHOS NDK window handle as parent",
                     ),
                 ))
             }
-            None => None,
+            None => (None, None),
         };
+        let ohos_attrs = attrs
+            .platform
+            .as_deref()
+            .and_then(|p| p.cast_ref::<PlatformSpecificWindowAttributes>())
+            .copied()
+            .unwrap_or_default();
+        if ohos_attrs.independent == Some(true)
+            && (parent.is_some() || attrs.window_type != WindowType::Window || attrs.modal)
+        {
+            return Err(CreateWindowError::InvalidAttribute(
+                winit_core::error::InvalidInput::new(
+                    "Independent OHOS windows must be non-modal top-level WindowType::Window without a parent",
+                ),
+            ));
+        }
         match attrs.window_type {
             WindowType::Window => (),
             WindowType::Popup if parent.is_none() => {
@@ -3125,7 +3582,9 @@ impl Window {
             .map(|p| p.lock().content_origin())
             .unwrap_or_default();
         let target_display = match &attrs.fullscreen {
-            Some(Fullscreen::Borderless(Some(monitor))) if !root && parent.is_none() => {
+            Some(Fullscreen::Borderless(Some(monitor)) | Fullscreen::Exclusive(monitor, _))
+                if !root && parent.is_none() =>
+            {
                 Some(monitor.native_id())
             }
             _ => None,
@@ -3159,8 +3618,8 @@ impl Window {
             }
         }
 
-        let id = if root {
-            GLOBAL_WINDOW
+        let (id, initial_show, independent) = if root {
+            (GLOBAL_WINDOW, attrs.visible, false)
         } else {
             let offset = attrs
                 .position
@@ -3173,8 +3632,13 @@ impl Window {
                     }
                 });
             let position = placement::absolute(origin, offset);
-            let id = openharmony_ability::window::create_os_window(
-                openharmony_ability::window::WindowCreateParams {
+            let independent = ohos_attrs.independent.unwrap_or(
+                parent.is_none() && attrs.window_type == WindowType::Window && !attrs.modal,
+            );
+            let initial_show = attrs.visible && (!attrs.content_protected || independent);
+            let id = el
+                .app
+                .create_os_window(openharmony_ability::window::WindowCreateParams {
                     name: attrs.title.clone(),
                     native_module_name: el.app.module_name(),
                     display_id: target_display.and_then(|id| i64::try_from(id).ok()),
@@ -3182,22 +3646,26 @@ impl Window {
                     height: i32::try_from(size.height).unwrap_or(i32::MAX),
                     x: position.x,
                     y: position.y,
-                    show: attrs.visible && !attrs.content_protected,
+                    show: initial_show,
                     focus: attrs.active,
                     modal: attrs.window_type == WindowType::Dialog && attrs.modal,
                     decorations: attrs.decorations,
+                    independent,
                     transparent: attrs.transparent,
+                    background_color: (!attrs.transparent)
+                        .then_some(ohos_attrs.background_color)
+                        .flatten(),
+                    parent_window_id: parent_id,
                     ..Default::default()
-                },
-            )
-            .map_err(|err| {
-                CreateWindowError::Os(OsError::new(
-                    line!(),
-                    file!(),
-                    std::io::Error::other(err.to_string()),
-                ))
-            })?;
-            WindowId::from_raw(id as usize)
+                })
+                .map_err(|err| {
+                    CreateWindowError::Os(OsError::new(
+                        line!(),
+                        file!(),
+                        std::io::Error::other(err.to_string()),
+                    ))
+                })?;
+            (WindowId::from_raw(id as usize), initial_show, independent)
         };
         let shared = if root {
             let shared = el
@@ -3238,13 +3706,14 @@ impl Window {
             let shared = Arc::new(SharedWindowState::new(
                 &el.app,
                 id.into_raw() as i64,
-                el.visible.get(),
+                independent || el.visible.get(),
             ));
             {
                 let mut state = shared.lock();
                 state.parent = parent.as_ref().map(Arc::downgrade);
                 state.display_id = display_id;
                 state.scale_factor = scale;
+                state.independent = independent;
             }
             el.windows.lock().unwrap().insert(id, shared.clone());
             shared
@@ -3252,9 +3721,11 @@ impl Window {
         let window = Self {
             window_type: attrs.window_type,
             app: el.app.clone(),
+            main_wake: el.main_wake.clone(),
             shared,
             id,
             root_claimed: el.root_claimed.clone(),
+            drag_drop: el.drag_drop.clone(),
             borrowed_windows: Default::default(),
         };
         // The HAR already waits for creation in requireWindow and destroy-window.
@@ -3272,12 +3743,22 @@ impl Window {
                 },
             );
             el.close_handlers.borrow_mut().insert(id, subscription);
+            if !attrs.visible {
+                let mut state = window.shared.lock();
+                state.deferred_tasks = Some(Vec::new());
+                state.host_materialized = false;
+            }
         }
-        window.configure(attrs);
+        window.configure(attrs, ohos_attrs, initial_show);
         Ok(window)
     }
 
-    fn configure(&self, attrs: WindowAttributes) {
+    fn configure(
+        &self,
+        attrs: WindowAttributes,
+        ohos_attrs: PlatformSpecificWindowAttributes,
+        initial_show: bool,
+    ) {
         let window = self;
         {
             let mut state = self.shared.lock();
@@ -3292,8 +3773,10 @@ impl Window {
             }
             state.positioner = attrs.positioner.unwrap_or_default();
             state.shown = attrs.visible;
+            state.privacy_pending = attrs.content_protected;
             state.resizable = attrs.resizable;
             state.enabled_buttons = attrs.enabled_buttons;
+            state.background_color = ohos_attrs.background_color;
             state.min_size = attrs
                 .min_surface_size
                 .map(|size| size.to_physical(state.scale_factor));
@@ -3306,14 +3789,25 @@ impl Window {
             self.shared.sync_active(&state);
         }
         if attrs.content_protected {
-            let show = self.id != GLOBAL_WINDOW && attrs.visible;
-            window.command("protect initial content", move |client, _, id| async move {
-                client.set_window_privacy_mode(id, true).await?;
-                if show {
-                    client.show_window(id).await?;
-                }
-                Ok(())
-            });
+            let show_after_privacy = self.id != GLOBAL_WINDOW && attrs.visible && !initial_show;
+            let wake = self.main_wake.clone();
+            window.command(
+                "protect initial content",
+                move |client, state, id| async move {
+                    let res = client.set_window_privacy_mode(id, true).await;
+                    {
+                        let mut locked = state.lock();
+                        locked.privacy_pending = false;
+                        state.sync_active(&locked);
+                    }
+                    wake.notify();
+                    if show_after_privacy {
+                        client.show_window(id).await?;
+                    }
+                    res?;
+                    Ok(())
+                },
+            );
         }
         // This bridge operation awaits WindowManager registration. The following
         // title, limits and button operations require an already registered ID.
@@ -3324,7 +3818,7 @@ impl Window {
             });
         }
         window.set_title(&attrs.title);
-        window.apply_buttons();
+        window.apply_buttons(!attrs.resizable);
         window.apply_limits();
         if self.id == GLOBAL_WINDOW {
             // OHOS color mode belongs to the Ability, including its children.
@@ -3346,6 +3840,12 @@ impl Window {
         }
         if attrs.transparent {
             window.set_transparent(true);
+        } else if self.id == GLOBAL_WINDOW {
+            if let Some(color) = ohos_attrs.background_color {
+                window.command("window background", move |client, _, id| async move {
+                    client.set_window_background_color(id, color).await
+                });
+            }
         }
         if attrs.blur {
             window.set_blur(true);
@@ -3389,7 +3889,13 @@ impl Window {
         let client = crate::plugins::window::WindowClient::new(&self.app);
         let state = self.shared.clone();
         let id = self.id.into_raw() as i64;
-        self.shared.commands.push(async move {
+        self.shared.enqueue(async move {
+            {
+                let locked = state.lock();
+                if locked.lifecycle.dropped_by_app || locked.lifecycle.closed {
+                    return;
+                }
+            }
             let result = match client {
                 Ok(client) => operation(client, state, id).await,
                 Err(error) => Err(error),
@@ -3398,6 +3904,49 @@ impl Window {
                 warn!("OHOS {name}: {error}");
             }
         });
+    }
+
+    fn ensure_materialized(&self) -> bool {
+        let mut state = self.shared.lock();
+        self.ensure_materialized_locked(&mut state).0
+    }
+
+    fn ensure_materialized_locked(&self, state: &mut WindowState) -> (bool, bool) {
+        let Some(pending) = state.deferred_tasks.take() else {
+            return (false, false);
+        };
+        let had_deferred_minimized = std::mem::replace(&mut state.deferred_minimized, false);
+        state.shown = true;
+        state.redraw_pending = true;
+        self.shared.sync_active(state);
+        let client = crate::plugins::window::WindowClient::new(&self.app);
+        let shared = self.shared.clone();
+        let id = self.id.into_raw() as i64;
+        self.shared.commands.push(async move {
+            {
+                let locked = shared.lock();
+                if locked.lifecycle.dropped_by_app || locked.lifecycle.closed {
+                    return;
+                }
+            }
+            let result = match client {
+                Ok(client) => client.show_window(id).await,
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => {
+                    let mut locked = shared.lock();
+                    locked.host_materialized = true;
+                    locked.minimized = false;
+                    shared.sync_active(&locked);
+                }
+                Err(error) => warn!("OHOS show window: {error}"),
+            }
+        });
+        for task in pending {
+            self.shared.commands.push(task);
+        }
+        (true, had_deferred_minimized)
     }
 
     fn apply_limits(&self) {
@@ -3418,110 +3967,51 @@ impl Window {
         });
     }
 
-    fn apply_buttons(&self) {
-        let state = self.shared.lock();
-        let buttons = state.enabled_buttons;
-        let flags = i32::from(buttons.contains(WindowButtons::CLOSE))
-            | (i32::from(buttons.contains(WindowButtons::MAXIMIZE)) << 1)
-            | (i32::from(buttons.contains(WindowButtons::MINIMIZE)) << 2)
-            | (i32::from(state.resizable) << 3);
-        drop(state);
-        self.command("window buttons", move |client, _, id| async move {
-            client.set_window_decoration_flags(id, flags).await
+    fn apply_buttons(&self, apply_root_resizable: bool) {
+        if self.id == GLOBAL_WINDOW {
+            if apply_root_resizable {
+                self.command("window controls", |client, state, id| async move {
+                    let resizable = state.lock().resizable;
+                    let _ = client.set_resize_by_drag(id, resizable).await;
+                    Ok(())
+                });
+            }
+            return;
+        }
+        self.command("window controls", |client, state, id| async move {
+            let (buttons, resizable) = {
+                let locked = state.lock();
+                (locked.enabled_buttons, locked.resizable)
+            };
+            let flags = i32::from(buttons.contains(WindowButtons::CLOSE))
+                | (i32::from(buttons.contains(WindowButtons::MAXIMIZE)) << 1)
+                | (i32::from(buttons.contains(WindowButtons::MINIMIZE)) << 2)
+                | (i32::from(resizable) << 3);
+            let _ = client.set_window_decoration_flags(id, flags).await;
+            client.set_resize_by_drag(id, resizable).await
         });
     }
 
-    fn update_ime(&self, data: window::ImeRequestData) {
-        use openharmony_ability::ime::Rect;
-        // IME_ERR_DETACHED and IME_ERR_CLIENT_NOT_EDITABLE.
-        const STALE_IME_ERRORS: [u32; 2] = [12_800_009, 12_800_016];
-        let window_id = self.id.into_raw() as i64;
-        let mut stale_context = None;
-        let Some(caps) = self.shared.lock().ime_capabilities else {
-            return;
-        };
-        if let Some(text) = data.surrounding_text.filter(|_| caps.surrounding_text()) {
-            let (cursor_byte, anchor_byte) = (text.cursor(), text.anchor());
-            let text = text.into_text();
-            let cursor = text[..cursor_byte].encode_utf16().count();
-            let anchor = text[..anchor_byte].encode_utf16().count();
-            self.shared.lock().ime_surrounding = Some(crate::ime_text::SurroundingText::new(
-                text.clone(),
-                cursor_byte,
-                anchor_byte,
-            ));
-            let text_state = openharmony_ability::ime::TextState {
-                text,
-                offset: 0,
-                selection: cursor.min(anchor)..cursor.max(anchor),
-                reversed: cursor < anchor,
-            };
-            if let Ok(Err(error)) = self
-                .app
-                .with_ime_for(window_id, |ime| ime.try_update_text_state(text_state))
-            {
-                warn!("Cannot update OHOS IME text state: {error}");
-                if STALE_IME_ERRORS.contains(&error.code()) {
-                    stale_context = Some("on update_ime_text_state");
-                }
+    fn run_on_main_thread(
+        &self,
+        context: &'static str,
+        task: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        if self.app.is_main_thread() {
+            task();
+            return true;
+        }
+        match self
+            .app
+            .main_thread()
+            .and_then(|scheduler| scheduler.dispatch(task))
+        {
+            Ok(()) => true,
+            Err(error) => {
+                warn!("Cannot marshal OHOS {context} onto UI thread: {error}");
+                false
             }
         }
-
-        if let Some((hint, purpose)) = data.hint_and_purpose.filter(|_| caps.hint_and_purpose()) {
-            let (enter_key, input_type) = ime_configuration(hint, purpose);
-            match self.app.with_ime_for(window_id, |ime| {
-                ime.try_update_configuration(enter_key, input_type)
-            }) {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    warn!("Cannot configure OHOS IME: {error}");
-                    if STALE_IME_ERRORS.contains(&error.code()) {
-                        stale_context = Some("on configure_ime");
-                    }
-                }
-                Err(error) => warn!("Cannot configure OHOS IME: {error}"),
-            }
-        }
-        if let Some((position, size)) = data.cursor_area.filter(|_| caps.cursor_area()) {
-            let state = self.shared.lock();
-            let position = position.to_physical::<f64>(state.scale_factor);
-            let size = size.to_physical::<f64>(state.scale_factor);
-            let rect = Rect {
-                left: f64::from(state.position.x + state.surface_position.x) + position.x,
-                top: f64::from(state.position.y + state.surface_position.y) + position.y,
-                width: size.width,
-                height: size.height,
-            };
-            drop(state);
-            match self
-                .app
-                .with_ime_for(window_id, |ime| ime.try_update_cursor(rect))
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    warn!("Cannot position OHOS IME: {error}");
-                    if STALE_IME_ERRORS.contains(&error.code()) {
-                        stale_context = Some("on update_ime_cursor");
-                    }
-                }
-                Err(error) => warn!("Cannot position OHOS IME: {error}"),
-            }
-        }
-        let Some(context) = stale_context else {
-            return;
-        };
-        let should_attach = {
-            let mut state = self.shared.lock();
-            if state.ime_capabilities.is_some() {
-                state.ime_reattach_needed = true;
-            }
-            state.ime_enabled() && state.focused
-        };
-        if !should_attach || !self.app.is_text_input_ready_for(window_id) {
-            return;
-        }
-        let attached = attach_ime_for(&self.app, window_id, context);
-        self.shared.lock().ime_reattach_needed = !attached;
     }
 
     pub fn request_redraw(&self) {
@@ -3554,6 +4044,13 @@ impl Window {
         self.shared.lock().real_window_id
     }
 
+    pub fn set_background_color(&self, color: u32) {
+        self.shared.lock().background_color = Some(color);
+        self.command("window background", move |client, _, id| async move {
+            client.set_window_background_color(id, color).await
+        });
+    }
+
     pub fn raw_window_handle_rwh_06(&self) -> Result<rwh_06::RawWindowHandle, rwh_06::HandleError> {
         let unavailable = rwh_06::HandleError::Unavailable;
         let state = self.shared.lock();
@@ -3584,29 +4081,67 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        {
+        let (never_materialized, dropped_tasks) = {
             let mut state = self.shared.lock();
             if state.lifecycle.closed {
                 return;
             }
             state.lifecycle.dropped_by_app = true;
+            let dropped_tasks = state.deferred_tasks.take();
+            let never_materialized = self.id != GLOBAL_WINDOW && dropped_tasks.is_some();
+            if never_materialized {
+                state.deferred_dropped = true;
+            }
             state.clipboard_events.clear();
             state.cursor_animation = None;
             state.redraw_pending = false;
             state.dragging = None;
+            state.move_request.cancel();
             self.shared.sync_active(&state);
             self.shared.geometry.cancel();
+            (never_materialized, dropped_tasks)
+        };
+        drop(dropped_tasks);
+        self.drag_drop.lock().unwrap().discard_window(self.id);
+        let id = self.id;
+        if self.app.is_main_thread() {
+            crate::drag_drop::cancel_outgoing(Some(id));
+        } else if let Ok(scheduler) = self.app.main_thread() {
+            let _ = scheduler.dispatch(move || crate::drag_drop::cancel_outgoing(Some(id)));
         }
         if self.id == GLOBAL_WINDOW {
             // The host keeps its root XComponent. Only the winit owner goes away.
             self.root_claimed.store(false, Ordering::Release);
-            crate::frame::main_wake(&self.app).notify();
+            self.main_wake.notify();
         } else {
-            self.command("destroy window", move |client, _, id| async move {
-                client.destroy_window(id).await?;
-                openharmony_ability::notify_window_close(id as i32);
-                Ok(())
+            let client = crate::plugins::window::WindowClient::new(&self.app);
+            let shared = self.shared.clone();
+            let wake = self.main_wake.clone();
+            let id = self.id.into_raw() as i64;
+            self.shared.commands.push(async move {
+                let result = match client {
+                    Ok(client) => client.destroy_window(id).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    warn!("OHOS destroy window: {error}");
+                }
+                let notify = {
+                    let mut locked = shared.lock();
+                    if !locked.host_materialized && !locked.lifecycle.closed {
+                        locked.deferred_dropped = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if notify {
+                    wake.notify();
+                }
             });
+            if never_materialized {
+                self.main_wake.notify();
+            }
         }
     }
 }
@@ -3723,45 +4258,24 @@ impl CoreWindow for Window {
     }
 
     fn safe_area(&self) -> PhysicalInsets<u32> {
-        if self.id != GLOBAL_WINDOW {
-            return PhysicalInsets::default();
-        }
-
-        let mut top = 0;
-        let mut left = 0;
-        let mut bottom = 0;
-        let mut right = 0;
-        let content = self.app.content_rect();
-        let vertical = |rect: Rect| {
-            if rect.width <= 0
-                || i64::from(rect.left) >= i64::from(content.left) + i64::from(content.width)
-                || i64::from(rect.left) + i64::from(rect.width) <= i64::from(content.left)
-            {
-                return (0, 0);
-            }
-            crate::safe_area::edge_insets(content.top, content.height, rect.top, rect.height)
-        };
-        let horizontal = |rect: Rect| {
-            if rect.height <= 0
-                || i64::from(rect.top) >= i64::from(content.top) + i64::from(content.height)
-                || i64::from(rect.top) + i64::from(rect.height) <= i64::from(content.top)
-            {
-                return (0, 0);
-            }
-            crate::safe_area::edge_insets(content.left, content.width, rect.left, rect.width)
-        };
-
-        for (area_type, area) in self.app.avoid_areas() {
-            if !area.visible || matches!(area_type, AvoidAreaType::Keyboard) {
-                continue;
-            }
-            top = top.max(vertical(area.top_rect).0);
-            left = left.max(horizontal(area.left_rect).0);
-            bottom = bottom.max(vertical(area.bottom_rect).1);
-            right = right.max(horizontal(area.right_rect).1);
-        }
-
-        PhysicalInsets::new(top, left, bottom, right)
+        let window_id = self.id.into_raw() as i64;
+        let content = self.app.content_rect_for(window_id);
+        let rect = |r: Rect| (r.left, r.top, r.width, r.height);
+        crate::safe_area::compute_safe_area(
+            rect(content),
+            self.app
+                .avoid_areas_for(window_id)
+                .into_iter()
+                .map(|(area_type, area)| crate::safe_area::RawAvoidArea {
+                    visible: area.visible,
+                    is_cutout: matches!(area_type, AvoidAreaType::Cutout),
+                    is_keyboard: matches!(area_type, AvoidAreaType::Keyboard),
+                    top: rect(area.top_rect),
+                    left: rect(area.left_rect),
+                    bottom: rect(area.bottom_rect),
+                    right: rect(area.right_rect),
+                }),
+        )
     }
 
     fn set_min_surface_size(&self, size: Option<Size>) {
@@ -3795,10 +4309,13 @@ impl CoreWindow for Window {
     }
 
     fn set_transparent(&self, transparent: bool) {
+        let color = if transparent {
+            0
+        } else {
+            self.shared.lock().background_color.unwrap_or(0xff000000)
+        };
         self.command("window background", move |client, _, id| async move {
-            client
-                .set_window_background_color(id, if transparent { 0 } else { 0xff000000 })
-                .await
+            client.set_window_background_color(id, color).await
         });
     }
 
@@ -3816,10 +4333,23 @@ impl CoreWindow for Window {
             state.shown = visible;
             state.redraw_pending |= visible;
             self.shared.sync_active(&state);
-        }
-        self.command("window visibility", move |client, _, id| async move {
             if visible {
-                client.show_window(id).await
+                let (materialized, had_deferred_minimized) =
+                    self.ensure_materialized_locked(&mut state);
+                if materialized && !had_deferred_minimized {
+                    return;
+                }
+            } else if state.deferred_tasks.is_some() {
+                return;
+            }
+        }
+        self.command("window visibility", move |client, state, id| async move {
+            if visible {
+                client.show_window(id).await?;
+                let mut locked = state.lock();
+                locked.minimized = false;
+                state.sync_active(&locked);
+                Ok(())
             } else {
                 client.minimize_window(id).await
             }
@@ -3833,7 +4363,7 @@ impl CoreWindow for Window {
 
     fn set_resizable(&self, resizable: bool) {
         self.shared.lock().resizable = resizable;
-        self.apply_buttons();
+        self.apply_buttons(true);
     }
 
     fn is_resizable(&self) -> bool {
@@ -3842,7 +4372,7 @@ impl CoreWindow for Window {
 
     fn set_enabled_buttons(&self, buttons: WindowButtons) {
         self.shared.lock().enabled_buttons = buttons;
-        self.apply_buttons();
+        self.apply_buttons(false);
     }
 
     fn enabled_buttons(&self) -> WindowButtons {
@@ -3850,11 +4380,28 @@ impl CoreWindow for Window {
     }
 
     fn set_minimized(&self, minimized: bool) {
-        self.command("minimize window", move |client, _, id| async move {
+        {
+            let mut state = self.shared.lock();
+            if minimized {
+                if state.deferred_tasks.is_some() {
+                    state.deferred_minimized = true;
+                }
+            } else {
+                let (materialized, had_deferred_minimized) =
+                    self.ensure_materialized_locked(&mut state);
+                if materialized && !had_deferred_minimized {
+                    return;
+                }
+            }
+        }
+        self.command("minimize window", move |client, state, id| async move {
             if minimized {
                 client.minimize_window(id).await?;
             } else {
                 client.show_window(id).await?;
+                let mut locked = state.lock();
+                locked.minimized = false;
+                state.sync_active(&locked);
             }
             Ok(())
         });
@@ -3881,10 +4428,87 @@ impl CoreWindow for Window {
     }
 
     fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
+        let wake = self.main_wake.clone();
         self.command("fullscreen", move |client, state, id| async move {
+            if let Some(
+                Fullscreen::Borderless(Some(ref monitor)) | Fullscreen::Exclusive(ref monitor, _),
+            ) = fullscreen
+            {
+                let target_id = monitor.native_id();
+                let (current_display, was_fullscreen, was_maximized, outer_size, surface_size) = {
+                    let locked = state.lock();
+                    (
+                        locked.display_id,
+                        locked.fullscreen.is_some(),
+                        locked.maximized,
+                        locked.outer_size,
+                        locked.surface_size,
+                    )
+                };
+                if current_display != Some(target_id) {
+                    if let (Ok(display_id), Some(mode)) =
+                        (i64::try_from(target_id), monitor.current_video_mode())
+                    {
+                        let size = mode.size();
+                        if size.width > 0 && size.height > 0 {
+                            if was_fullscreen {
+                                let _ = client.set_fullscreen(id, false).await;
+                            }
+                            if was_maximized
+                                || client.is_window_maximized(id).await.unwrap_or(false)
+                            {
+                                let _ = client.recover_window(id).await;
+                            }
+                            let live_bounds = client
+                                .get_geometry_on_display(id)
+                                .await
+                                .ok()
+                                .and_then(|g| {
+                                    u32::try_from(g.bounds.width)
+                                        .ok()
+                                        .zip(u32::try_from(g.bounds.height).ok())
+                                })
+                                .map(|(w, h)| PhysicalSize::new(w, h))
+                                .unwrap_or_default();
+                            let fallback = nonzero_size_or(outer_size, surface_size);
+                            let existing = nonzero_size_or(live_bounds, fallback);
+                            let bounds = nonzero_size_or(existing, size);
+                            let width = i64::from(bounds.width.clamp(1, size.width));
+                            let height = i64::from(bounds.height.clamp(1, size.height));
+                            let request = crate::plugins::window::WindowDisplayBoundsRequest {
+                                window_id: id,
+                                display_id,
+                                x: 0,
+                                y: 0,
+                                width,
+                                height,
+                            };
+                            match client.set_bounds_on_display(request).await {
+                                Ok(()) => {
+                                    if client
+                                        .get_geometry_on_display(id)
+                                        .await
+                                        .is_ok_and(|g| g.display_id == display_id)
+                                    {
+                                        {
+                                            let mut locked = state.lock();
+                                            if locked.display_id != Some(target_id) {
+                                                locked.display_id = Some(target_id);
+                                                locked.display_dirty = true;
+                                            }
+                                        }
+                                        wake.notify();
+                                    }
+                                }
+                                Err(error) => {
+                                    warn!("OHOS fullscreen move to display {target_id}: {error}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             client.set_fullscreen(id, fullscreen.is_some()).await?;
-            // The host can enter borderless fullscreen on the window's current
-            // display. It cannot switch video modes or migrate an existing window.
             let mut locked = state.lock();
             locked.fullscreen = fullscreen.map(|requested| {
                 let monitor = match requested {
@@ -3926,7 +4550,7 @@ impl CoreWindow for Window {
     }
 
     fn set_window_icon(&self, window_icon: Option<winit_core::icon::Icon>) {
-        if self.id != GLOBAL_WINDOW {
+        if self.id != GLOBAL_WINDOW && !self.shared.lock().independent {
             warn!("OHOS child windows share their Ability icon");
             return;
         }
@@ -3968,44 +4592,87 @@ impl CoreWindow for Window {
         match request {
             ImeRequest::Enable(enable) => {
                 let (capabilities, data) = enable.into_raw();
-                let mut state = self.shared.lock();
-                if state.ime_capabilities.is_some() {
-                    return Err(ImeRequestError::AlreadyEnabled);
-                }
-                state.ime_capabilities = Some(capabilities);
-                state.ime_reattach_needed = false;
-                state.ime_preedit_active = false;
-                state.ime_surrounding = None;
-                drop(state);
-                self.update_ime(data);
-                let attached = self.has_focus()
-                    && self.app.is_text_input_ready_for(window_id)
-                    && show_ime_for(&self.app, window_id, "on ImeRequest::Enable");
-                if !attached {
+                let generation = {
                     let mut state = self.shared.lock();
                     if state.ime_capabilities.is_some() {
+                        return Err(ImeRequestError::AlreadyEnabled);
+                    }
+                    state.ime_generation = state.ime_generation.wrapping_add(1);
+                    state.ime_capabilities = Some(capabilities);
+                    state.ime_reattach_needed = false;
+                    state.ime_preedit_active = false;
+                    state.ime_surrounding = None;
+                    state.ime_generation
+                };
+                let app = self.app.clone();
+                let shared = self.shared.clone();
+                let scheduled = self.run_on_main_thread("IME enable", move || {
+                    {
+                        let state = shared.lock();
+                        if state.ime_generation != generation || !state.ime_enabled() {
+                            return;
+                        }
+                    }
+                    update_ime_for(&app, &shared, window_id, capabilities, data);
+                    let focused = shared.lock().focused;
+                    let attached = focused
+                        && app.is_text_input_ready_for(window_id)
+                        && show_ime_for(&app, window_id, "on ImeRequest::Enable");
+                    if !attached {
+                        let mut state = shared.lock();
+                        if state.ime_generation == generation && state.ime_capabilities.is_some() {
+                            state.ime_reattach_needed = true;
+                        }
+                    }
+                });
+                if !scheduled {
+                    let mut state = self.shared.lock();
+                    if state.ime_generation == generation && state.ime_capabilities.is_some() {
                         state.ime_reattach_needed = true;
                     }
                 }
             }
             ImeRequest::Update(data) => {
-                if self.shared.lock().ime_capabilities.is_none() {
-                    return Err(ImeRequestError::NotEnabled);
-                }
-                self.update_ime(data);
+                let (capabilities, generation) = {
+                    let state = self.shared.lock();
+                    let Some(capabilities) = state.ime_capabilities else {
+                        return Err(ImeRequestError::NotEnabled);
+                    };
+                    (capabilities, state.ime_generation)
+                };
+                let app = self.app.clone();
+                let shared = self.shared.clone();
+                let _ = self.run_on_main_thread("IME update", move || {
+                    {
+                        let state = shared.lock();
+                        if state.ime_generation != generation || !state.ime_enabled() {
+                            return;
+                        }
+                    }
+                    update_ime_for(&app, &shared, window_id, capabilities, data);
+                });
             }
             ImeRequest::Disable => {
-                let mut state = self.shared.lock();
-                state.ime_capabilities = None;
-                state.ime_reattach_needed = false;
-                state.ime_preedit_active = false;
-                state.ime_surrounding = None;
-                drop(state);
-                let _ = self.app.set_text_input_active_for(window_id, false);
-                self.app.hide_keyboard_for(window_id);
-                if let Err(error) = self.app.try_detach_ime_for(window_id) {
-                    warn!("Cannot detach OHOS IME for window {window_id}: {error}");
+                {
+                    let mut state = self.shared.lock();
+                    state.ime_generation = state.ime_generation.wrapping_add(1);
+                    state.ime_capabilities = None;
+                    state.ime_reattach_needed = false;
+                    state.ime_preedit_active = false;
+                    state.ime_surrounding = None;
                 }
+                let app = self.app.clone();
+                let shared = self.shared.clone();
+                let _ = self.run_on_main_thread("IME disable", move || {
+                    if shared.lock().ime_capabilities.is_some() {
+                        return;
+                    }
+                    let _ = app.set_text_input_active_for(window_id, false);
+                    app.hide_keyboard_for(window_id);
+                    if let Err(error) = app.try_detach_ime_for(window_id) {
+                        warn!("Cannot detach OHOS IME for window {window_id}: {error}");
+                    }
+                });
             }
             _ => return Err(ImeRequestError::NotSupported),
         }
@@ -4018,8 +4685,15 @@ impl CoreWindow for Window {
     }
 
     fn focus_window(&self) {
-        self.command("focus window", |client, _, id| async move {
-            client.focus_window(id).await
+        let materialized = self.ensure_materialized();
+        self.command("focus window", move |client, state, id| async move {
+            client.focus_window(id).await?;
+            if materialized {
+                let mut locked = state.lock();
+                locked.minimized = false;
+                state.sync_active(&locked);
+            }
+            Ok(())
         });
     }
 
@@ -4060,6 +4734,11 @@ impl CoreWindow for Window {
     }
 
     fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), RequestError> {
+        if openharmony_ability::sdk_api_version() < 22 {
+            return Err(RequestError::NotSupported(NotSupportedError::new(
+                "cursor grab requires OHOS API 22+",
+            )));
+        }
         let id = self.shared.lock().real_window_id.ok_or_else(|| {
             RequestError::NotSupported(NotSupportedError::new("OHOS window id is not ready"))
         })?;
@@ -4093,6 +4772,9 @@ impl CoreWindow for Window {
 
     fn drag_window(&self) -> Result<(), RequestError> {
         let mut state = self.shared.lock();
+        if state.lifecycle.closed || state.lifecycle.dropped_by_app {
+            return Ok(());
+        }
         state.dragging = Some(WindowDrag {
             direction: None,
             pointer: PhysicalPosition::new(
@@ -4101,7 +4783,11 @@ impl CoreWindow for Window {
             ),
             position: state.position,
             size: state.surface_size,
+            moved: false,
         });
+        if openharmony_ability::sdk_api_version() >= 14 {
+            state.move_request.request();
+        }
         Ok(())
     }
 
@@ -4109,20 +4795,46 @@ impl CoreWindow for Window {
         if !self.is_resizable() {
             return Err(NotSupportedError::new("window is not resizable").into());
         }
-        self.drag_window()?;
-        if let Some(drag) = &mut self.shared.lock().dragging {
-            drag.direction = Some(direction);
+        let mut state = self.shared.lock();
+        if state.lifecycle.closed || state.lifecycle.dropped_by_app {
+            return Ok(());
         }
+        state.move_request.cancel();
+        state.dragging = Some(WindowDrag {
+            direction: Some(direction),
+            pointer: PhysicalPosition::new(
+                state.pointer_position.x + f64::from(state.position.x),
+                state.pointer_position.y + f64::from(state.position.y),
+            ),
+            position: state.position,
+            size: state.surface_size,
+            moved: false,
+        });
         Ok(())
     }
 
-    fn show_window_menu(&self, _position: Position) {
+    fn show_window_menu(&self, position: Position) {
         use crate::plugins::window::{WindowClient, WindowPromptRequest};
+        let (scale_factor, maximized, fullscreen) = {
+            let state = self.shared.lock();
+            if state.lifecycle.closed || state.lifecycle.dropped_by_app {
+                return;
+            }
+            (
+                state.scale_factor,
+                state.maximized,
+                state.fullscreen.is_some(),
+            )
+        };
         let app = self.app.clone();
         let id = self.id.into_raw() as i64;
+        let content = self.app.content_rect_for(id);
+        let (x, y) = placement::window_menu_anchor(
+            position,
+            PhysicalPosition::new(content.left, content.top),
+            scale_factor,
+        );
         let shared = Arc::downgrade(&self.shared);
-        let maximized = self.is_maximized();
-        let fullscreen = self.fullscreen().is_some();
         crate::task::spawn(async move {
             let result = async {
                 let client = WindowClient::new(&app)?;
@@ -4145,17 +4857,48 @@ impl CoreWindow for Window {
                         ],
                         cancel_index: Some(4),
                         cancel_on_touch_outside: true,
+                        x,
+                        y,
                     })
                     .await?;
+                let Some(shared) = shared.upgrade() else {
+                    return Ok::<_, openharmony_ability::napi_ohos::Error>(());
+                };
                 match selected {
-                    0 => client.minimize_window(id).await?,
-                    1 if maximized => client.recover_window(id).await?,
-                    1 => client.maximize_window(id).await?,
-                    2 => client.set_fullscreen(id, !fullscreen).await?,
+                    0..=2 => {
+                        let state = shared.clone();
+                        shared.enqueue(async move {
+                            {
+                                let locked = state.lock();
+                                if locked.lifecycle.dropped_by_app || locked.lifecycle.closed {
+                                    return;
+                                }
+                            }
+                            let result = match selected {
+                                0 => client.minimize_window(id).await,
+                                1 if maximized => client.recover_window(id).await,
+                                1 => client.maximize_window(id).await,
+                                2 => client.set_fullscreen(id, !fullscreen).await,
+                                _ => Ok(()),
+                            };
+                            match result {
+                                Ok(()) => {
+                                    let mut locked = state.lock();
+                                    match selected {
+                                        1 => locked.maximized = !maximized,
+                                        2 => {
+                                            locked.fullscreen = (!fullscreen)
+                                                .then_some(Fullscreen::Borderless(None));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Err(error) => warn!("OHOS window menu: {error}"),
+                            }
+                        });
+                    }
                     3 => {
-                        if let Some(shared) = shared.upgrade() {
-                            shared.request_close(&crate::frame::main_wake(&app));
-                        }
+                        shared.request_close(&crate::frame::main_wake(&app));
                     }
                     _ => {}
                 }
@@ -4180,17 +4923,35 @@ impl CoreWindow for Window {
             AppControlBridgePlugin, SetColorModeRequest, SetColorModeResponse,
         };
         let bridge = self.app.bridge();
+        let state = self.shared.clone();
         let color_mode = match theme {
             Some(Theme::Dark) => 0,
             Some(Theme::Light) => 1,
             None => 2,
         };
-        self.shared.commands.push(async move {
+        self.shared.enqueue(async move {
+            {
+                let locked = state.lock();
+                if locked.lifecycle.dropped_by_app || locked.lifecycle.closed {
+                    return;
+                }
+            }
             let result = async {
-                bridge?.call_sync_from_worker::<AppControlBridgePlugin, SetColorModeRequest, SetColorModeResponse>(
-                    "set-color-mode", SetColorModeRequest { color_mode },
-                ).await
-            }.await;
+                bridge?
+                    .call_sync_from_worker::<
+                        AppControlBridgePlugin,
+                        SetColorModeRequest,
+                        SetColorModeResponse,
+                    >(
+                        "set-color-mode",
+                        SetColorModeRequest {
+                            color_mode,
+                            request_id: None,
+                        },
+                    )
+                    .await
+            }
+            .await;
             if let Err(error) = result {
                 warn!("OHOS color mode: {error}");
             }
@@ -4330,6 +5091,116 @@ fn ime_configuration(
     (enter_key, input_type)
 }
 
+fn allows_device_events(allowed: DeviceEvents, focused: bool) -> bool {
+    crate::pointer::allows_device_events(allowed, focused)
+}
+
+fn pointer_device_id(pointer: &openharmony_ability::PointerInputData) -> Option<DeviceId> {
+    crate::pointer::device_id(pointer.device_id)
+}
+
+fn mouse_motion(
+    mouse: &openharmony_ability::MouseInputData,
+) -> Option<(Option<DeviceId>, event::DeviceEvent)> {
+    crate::pointer::raw_mouse_motion(
+        mouse.action == OhosMouseAction::Move,
+        mouse.device_id,
+        mouse.raw_delta_x,
+        mouse.raw_delta_y,
+    )
+}
+
+fn update_ime_for(
+    app: &OpenHarmonyApp,
+    shared: &SharedWindowState,
+    window_id: i64,
+    caps: ImeCapabilities,
+    data: window::ImeRequestData,
+) {
+    use openharmony_ability::ime::Rect;
+    // IME_ERR_DETACHED and IME_ERR_CLIENT_NOT_EDITABLE.
+    const STALE_IME_ERRORS: [u32; 2] = [12_800_009, 12_800_016];
+    let mut stale_context = None;
+    if let Some(text) = data.surrounding_text.filter(|_| caps.surrounding_text()) {
+        let (cursor_byte, anchor_byte) = (text.cursor(), text.anchor());
+        let text = text.into_text();
+        let cursor = text[..cursor_byte].encode_utf16().count();
+        let anchor = text[..anchor_byte].encode_utf16().count();
+        shared.lock().ime_surrounding = Some(crate::ime_text::SurroundingText::new(
+            text.clone(),
+            cursor_byte,
+            anchor_byte,
+        ));
+        let text_state = openharmony_ability::ime::TextState {
+            text,
+            offset: 0,
+            selection: cursor.min(anchor)..cursor.max(anchor),
+            reversed: cursor < anchor,
+        };
+        if let Ok(Err(error)) =
+            app.with_ime_for(window_id, |ime| ime.try_update_text_state(text_state))
+        {
+            warn!("Cannot update OHOS IME text state: {error}");
+            if STALE_IME_ERRORS.contains(&error.code()) {
+                stale_context = Some("on update_ime_text_state");
+            }
+        }
+    }
+
+    if let Some((hint, purpose)) = data.hint_and_purpose.filter(|_| caps.hint_and_purpose()) {
+        let (enter_key, input_type) = ime_configuration(hint, purpose);
+        match app.with_ime_for(window_id, |ime| {
+            ime.try_update_configuration(enter_key, input_type)
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                warn!("Cannot configure OHOS IME: {error}");
+                if STALE_IME_ERRORS.contains(&error.code()) {
+                    stale_context = Some("on configure_ime");
+                }
+            }
+            Err(error) => warn!("Cannot configure OHOS IME: {error}"),
+        }
+    }
+    if let Some((position, size)) = data.cursor_area.filter(|_| caps.cursor_area()) {
+        let state = shared.lock();
+        let position = position.to_physical::<f64>(state.scale_factor);
+        let size = size.to_physical::<f64>(state.scale_factor);
+        let rect = Rect {
+            left: f64::from(state.position.x + state.surface_position.x) + position.x,
+            top: f64::from(state.position.y + state.surface_position.y) + position.y,
+            width: size.width,
+            height: size.height,
+        };
+        drop(state);
+        match app.with_ime_for(window_id, |ime| ime.try_update_cursor(rect)) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                warn!("Cannot position OHOS IME: {error}");
+                if STALE_IME_ERRORS.contains(&error.code()) {
+                    stale_context = Some("on update_ime_cursor");
+                }
+            }
+            Err(error) => warn!("Cannot position OHOS IME: {error}"),
+        }
+    }
+    let Some(context) = stale_context else {
+        return;
+    };
+    let should_attach = {
+        let mut state = shared.lock();
+        if state.ime_capabilities.is_some() {
+            state.ime_reattach_needed = true;
+        }
+        state.ime_enabled() && state.focused
+    };
+    if !should_attach || !app.is_text_input_ready_for(window_id) {
+        return;
+    }
+    let attached = attach_ime_for(app, window_id, context);
+    shared.lock().ime_reattach_needed = !attached;
+}
+
 fn attach_ime_for(app: &OpenHarmonyApp, window_id: i64, context: &str) -> bool {
     let _ = app.set_text_input_active_for(window_id, true);
     if openharmony_ability::version::sdk_api_version() >= 26 {
@@ -4456,6 +5327,35 @@ mod tests {
         assert_eq!(theme(ColorMode::Dark), Some(Theme::Dark));
         assert_eq!(theme(ColorMode::Light), Some(Theme::Light));
         assert_eq!(theme(ColorMode::NoSet), None);
+    }
+
+    #[test]
+    fn mouse_input_maps_raw_motion_and_device_id() {
+        let mut mouse = openharmony_ability::MouseInputData {
+            x: 10.0,
+            y: 20.0,
+            window_x: Some(10.0),
+            window_y: Some(20.0),
+            screen_x: 10.0,
+            screen_y: 20.0,
+            timestamp: 123,
+            action: OhosMouseAction::Move,
+            button: OhosMouseButton::NoneButton,
+            pointer_id: Some(0),
+            device_id: Some(17),
+            buttons_pressed: Some(false),
+            raw_delta_x: Some(4.0),
+            raw_delta_y: Some(-6.5),
+        };
+        assert_eq!(
+            mouse_motion(&mouse),
+            Some((
+                Some(DeviceId::from_raw(17)),
+                event::DeviceEvent::PointerMotion { delta: (4.0, -6.5) },
+            ))
+        );
+        mouse.action = OhosMouseAction::Press;
+        assert_eq!(mouse_motion(&mouse), None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Winit uses coordinates relative to the parent content area for child roles.
 //! The OHOS window manager always moves windows in display coordinates.
-use dpi::{PhysicalPosition, PhysicalSize};
+use dpi::{PhysicalPosition, PhysicalSize, Position};
 use winit_core::window::WindowPositioner;
 
 pub(crate) fn absolute(
@@ -45,4 +45,38 @@ pub(crate) fn place(
         ),
     );
     (position.to_physical(scale), size.to_physical(scale))
+}
+
+pub(crate) fn window_menu_anchor(
+    position: Position,
+    content_origin: PhysicalPosition<i32>,
+    scale_factor: f64,
+) -> (Option<f64>, Option<f64>) {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let surface_px = position.to_physical::<f64>(scale);
+    let raw_x = (surface_px.x + f64::from(content_origin.x)) / scale;
+    let raw_y = (surface_px.y + f64::from(content_origin.y)) / scale;
+    if raw_x.is_finite() && raw_y.is_finite() {
+        (Some(raw_x.max(0.0)), Some(raw_y.max(0.0)))
+    } else {
+        (None, None)
+    }
+}
+
+pub(crate) fn merge_refresh_rates(
+    supported: impl IntoIterator<Item = u32>,
+    current: u32,
+) -> Vec<u32> {
+    let mut rates: Vec<u32> = supported
+        .into_iter()
+        .chain(std::iter::once(current))
+        .filter(|&rate| rate > 0)
+        .collect();
+    rates.sort_unstable();
+    rates.dedup();
+    rates
 }
