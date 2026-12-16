@@ -9,10 +9,12 @@ mod app {
 
     use winit::application::ApplicationHandler;
     use winit::cursor::{Cursor, CustomCursorSource};
+    use winit::data_transfer::{TransferType, TypeHint};
     use winit::dpi::{PhysicalPosition, PhysicalSize};
     use winit::error::CreateWindowError;
     use winit::event::{ElementState, StartCause, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+    use winit::icon::RgbaIcon;
     use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
     use winit::window::{
         ImeCapabilities, ImeEnableRequest, ImeHint, ImePurpose, ImeRequest, ImeRequestData, Window,
@@ -20,8 +22,8 @@ mod app {
     };
     use winit_ohos::ability::{ability, OpenHarmonyApp};
     use winit_ohos::{
-        ActiveEventLoopExtOpenHarmony, EventLoop as OhosEventLoop, EventLoopExtOpenHarmony,
-        WindowExtOpenHarmony,
+        ActiveEventLoopExtOpenHarmony, DataTransferType, EventLoop as OhosEventLoop,
+        EventLoopExtOpenHarmony, WindowAttributesExtOpenHarmony, WindowExtOpenHarmony,
     };
 
     use super::egl::{EglRenderer, RenderSnapshot};
@@ -47,7 +49,6 @@ mod app {
         },
         SubWindowClosing {
             rendered_frames: u32,
-            destroyed_event: bool,
             deadline: Instant,
         },
         Done,
@@ -58,14 +59,19 @@ mod app {
         window_ok: bool,
         popup_rejected: bool,
         dialog_rejected: bool,
+        independent_popup_rejected: bool,
+        transfer_type_ok: bool,
         custom_cursor_ok: bool,
         monitors_ok: bool,
+        video_modes_ok: bool,
         real_window_id_logged: bool,
         vsync_ok: bool,
         idle_proxy_ok: bool,
         wait_until_ok: bool,
         ime_ok: bool,
-        sub_window_attempted: bool,
+        sub_window_ok: bool,
+        sub_attributes_ok: bool,
+        early_window_events: u32,
     }
 
     impl ProbeResults {
@@ -74,13 +80,19 @@ mod app {
                 && self.window_ok
                 && self.popup_rejected
                 && self.dialog_rejected
+                && self.independent_popup_rejected
+                && self.transfer_type_ok
                 && self.custom_cursor_ok
                 && self.monitors_ok
+                && self.video_modes_ok
                 && self.vsync_ok
                 && self.idle_proxy_ok
                 && self.wait_until_ok
                 && self.ime_ok
-                && self.sub_window_attempted
+                && self.real_window_id_logged
+                && self.sub_attributes_ok
+                && self.sub_window_ok
+                && self.early_window_events == 0
         }
     }
 
@@ -91,6 +103,7 @@ mod app {
         root_window: Option<Box<dyn Window>>,
         sub_window: Option<Box<dyn Window>>,
         sub_window_id: Option<WindowId>,
+        sub_target_size: PhysicalSize<u32>,
         phase: ProbePhase,
         results: ProbeResults,
         stage_progress: u32,
@@ -114,6 +127,7 @@ mod app {
                 root_window: None,
                 sub_window: None,
                 sub_window_id: None,
+                sub_target_size: PhysicalSize::new(416, 320),
                 phase: ProbePhase::Burst120 {
                     frames: 0,
                     started: None,
@@ -125,14 +139,19 @@ mod app {
                     window_ok: false,
                     popup_rejected: false,
                     dialog_rejected: false,
+                    independent_popup_rejected: false,
+                    transfer_type_ok: false,
                     custom_cursor_ok: false,
                     monitors_ok: false,
+                    video_modes_ok: false,
                     real_window_id_logged: false,
                     vsync_ok: false,
                     idle_proxy_ok: false,
                     wait_until_ok: false,
                     ime_ok: false,
-                    sub_window_attempted: false,
+                    sub_window_ok: false,
+                    sub_attributes_ok: false,
+                    early_window_events: 0,
                 },
                 stage_progress: 1,
                 probes_passed: None,
@@ -167,18 +186,23 @@ mod app {
         fn log_summary(&self, pass: bool) {
             let summary = if pass { "PASS" } else { "FAIL" };
             log::info!(
-                "WINIT_OHOS_PROBE summary={summary} provider={} window={} popup_rejected={} dialog_rejected={} custom_cursor={} monitors={} vsync={} idle_proxy={} wait_until={} ime={} sub_window_attempted={} real_window_id_resolved={}",
+                "WINIT_OHOS_PROBE summary={summary} provider={} window={} popup_rejected={} dialog_rejected={} independent_popup_rejected={} transfer_type={} custom_cursor={} monitors={} video_modes={} vsync={} idle_proxy={} wait_until={} ime={} sub_window_ok={} sub_attributes_ok={} early_window_events={} real_window_id_resolved={}",
                 self.results.provider_ok,
                 self.results.window_ok,
                 self.results.popup_rejected,
                 self.results.dialog_rejected,
+                self.results.independent_popup_rejected,
+                self.results.transfer_type_ok,
                 self.results.custom_cursor_ok,
                 self.results.monitors_ok,
+                self.results.video_modes_ok,
                 self.results.vsync_ok,
                 self.results.idle_proxy_ok,
                 self.results.wait_until_ok,
                 self.results.ime_ok,
-                self.results.sub_window_attempted,
+                self.results.sub_window_ok,
+                self.results.sub_attributes_ok,
+                self.results.early_window_events,
                 self.results.real_window_id_logged,
             );
         }
@@ -235,28 +259,45 @@ mod app {
         }
 
         fn run_ime_and_spawn_sub_window(&mut self, event_loop: &dyn ActiveEventLoop) {
-            if self.root_window.is_none() {
+            let Some(root) = &self.root_window else {
                 self.finish_all_probes(event_loop);
                 return;
-            }
+            };
+            let sub_target_size = compute_sub_target_size(root.as_ref());
 
             self.run_ime_probe();
             self.stage_progress = 5;
 
+            self.sub_target_size = sub_target_size;
             let sub_attrs = WindowAttributes::default()
                 .with_title("winit-ohos sub")
-                .with_surface_size(PhysicalSize::new(420, 320));
-            self.results.sub_window_attempted = true;
+                .with_surface_size(sub_target_size)
+                .with_surface_resize_increments(PhysicalSize::new(16, 16))
+                .with_visible(false)
+                .with_background_color(Some(0xff142030));
             match event_loop.create_window(sub_attrs) {
                 Ok(sub) => {
                     let sub_id = sub.id();
+                    // Both calls must work before the first XComponent surface exists.
+                    let hidden = sub.is_visible() == Some(false);
+                    sub.set_resizable(false);
+                    sub.set_visible(true);
+                    let sub_icon =
+                        RgbaIcon::new(vec![0xff; 2 * 2 * 4], 2, 2).expect("valid 2x2 RGBA icon");
+                    sub.set_window_icon(Some(sub_icon.into()));
+                    self.results.sub_attributes_ok = hidden;
+                    log::info!(
+                        "WINIT_OHOS_PROBE stage=early_attributes hidden={hidden} resizable={} increments={:?} target_size={sub_target_size:?}",
+                        sub.is_resizable(),
+                        sub.surface_resize_increments()
+                    );
                     log::info!(
                         "WINIT_OHOS_PROBE stage=sub_window_created sub_id={sub_id:?} real_window_id={:?}",
                         sub.real_window_id()
                     );
                     self.sub_window_id = Some(sub_id);
                     self.sub_window = Some(sub);
-                    let deadline = Instant::now() + Duration::from_millis(1500);
+                    let deadline = Instant::now() + Duration::from_millis(3000);
                     event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
                     self.phase = ProbePhase::SubWindowRender {
                         frames: 0,
@@ -283,7 +324,6 @@ mod app {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
             self.phase = ProbePhase::SubWindowClosing {
                 rendered_frames,
-                destroyed_event: false,
                 deadline,
             };
         }
@@ -411,6 +451,11 @@ mod app {
                     };
                 }
             } else if let ProbePhase::SubWindowRender { frames, .. } = &mut self.phase {
+                // WM applies the content-size correction asynchronously. Require
+                // ten actual frames at the requested size within the same deadline.
+                if size != self.sub_target_size {
+                    return;
+                }
                 *frames += 1;
                 if *frames < 10 {
                     if let Some(sub) = &self.sub_window {
@@ -418,6 +463,18 @@ mod app {
                     }
                 } else {
                     let count = *frames;
+                    let increments = window.surface_resize_increments();
+                    let resizable = window.is_resizable();
+                    let visible = window.is_visible();
+                    let safe_area_ok = safe_area.top + safe_area.bottom <= size.height
+                        && safe_area.left + safe_area.right <= size.width;
+                    self.results.sub_attributes_ok &= !resizable
+                        && visible == Some(true)
+                        && increments == Some(PhysicalSize::new(16, 16))
+                        && safe_area_ok;
+                    log::info!(
+                        "WINIT_OHOS_PROBE stage=late_attributes size={size:?} resizable={resizable} visible={visible:?} increments={increments:?} safe_area={safe_area:?} safe_area_ok={safe_area_ok}"
+                    );
                     self.begin_close_sub_window(event_loop, count);
                 }
             }
@@ -443,11 +500,10 @@ mod app {
                     }
                     ProbePhase::SubWindowClosing {
                         rendered_frames,
-                        destroyed_event,
                         deadline,
                     } if Instant::now() >= deadline => {
                         log::info!(
-                            "WINIT_OHOS_PROBE stage=sub_window rendered_frames={rendered_frames} destroyed_event={destroyed_event}"
+                            "WINIT_OHOS_PROBE stage=sub_window rendered_frames={rendered_frames} destroyed_event=false"
                         );
                         self.finish_all_probes(event_loop);
                     }
@@ -471,7 +527,7 @@ mod app {
             } = self.phase
             {
                 let idle_ms = started.elapsed().as_millis();
-                self.results.idle_proxy_ok = true;
+                self.results.idle_proxy_ok = idle_redraws == 0;
                 self.stage_progress = 4;
                 log::info!(
                     "WINIT_OHOS_PROBE stage=idle_and_proxy idle_ms={idle_ms} idle_redraws={idle_redraws} proxy_woke=true"
@@ -493,8 +549,14 @@ mod app {
                     .expect("create root window");
 
                 let popup_attrs = WindowAttributes::default().with_window_type(WindowType::Popup);
+                let child_popup_attrs = WindowAttributes::default()
+                    .with_window_type(WindowType::Popup)
+                    .with_independent_window(false);
                 let popup_rejected = matches!(
                     event_loop.create_window(popup_attrs),
+                    Err(CreateWindowError::PopupNotSupported)
+                ) && matches!(
+                    event_loop.create_window(child_popup_attrs),
                     Err(CreateWindowError::PopupNotSupported)
                 );
 
@@ -503,6 +565,18 @@ mod app {
                     event_loop.create_window(dialog_attrs),
                     Err(CreateWindowError::DialogNotSupported)
                 );
+
+                let independent_popup_attrs = WindowAttributes::default()
+                    .with_window_type(WindowType::Popup)
+                    .with_independent_window(true);
+                let independent_popup_rejected = matches!(
+                    event_loop.create_window(independent_popup_attrs),
+                    Err(CreateWindowError::InvalidAttribute(_))
+                );
+                let transfer_type_ok =
+                    DataTransferType::new("image/png").matches(&TypeHint::Image {
+                        extension_hint: None,
+                    });
 
                 let cursor_source = CustomCursorSource::from_rgba(vec![255; 4 * 4 * 4], 4, 4, 1, 1)
                     .expect("valid 4x4 RGBA cursor");
@@ -523,22 +597,39 @@ mod app {
                 let primary = event_loop.primary_monitor();
                 let current = root.current_monitor();
                 let monitors_ok = !monitors.is_empty() && primary.is_some();
+                let primary_modes: Vec<_> = primary
+                    .as_ref()
+                    .map(|m| m.video_modes().collect())
+                    .unwrap_or_default();
                 let primary_rate = primary
                     .as_ref()
                     .and_then(|m| m.current_video_mode())
-                    .map(|mode| mode.refresh_rate_millihertz());
+                    .and_then(|mode| mode.refresh_rate_millihertz());
+                let video_modes_count = primary_modes.len();
+                let video_modes_ok = !primary_modes.is_empty()
+                    && primary_modes.windows(2).all(|pair| {
+                        pair[0].refresh_rate_millihertz() <= pair[1].refresh_rate_millihertz()
+                    })
+                    && primary_rate.is_none_or(|rate| {
+                        primary_modes
+                            .iter()
+                            .any(|mode| mode.refresh_rate_millihertz() == Some(rate))
+                    });
 
                 let window_app_ok = root.openharmony_app().module_name() == self.expected_module;
                 self.results.window_ok =
                     active_app_ok && window_app_ok && root.surface_size().width > 0;
                 self.results.popup_rejected = popup_rejected;
                 self.results.dialog_rejected = dialog_rejected;
+                self.results.independent_popup_rejected = independent_popup_rejected;
+                self.results.transfer_type_ok = transfer_type_ok;
                 self.results.custom_cursor_ok = custom_cursor_ok;
                 self.results.monitors_ok = monitors_ok;
+                self.results.video_modes_ok = video_modes_ok;
                 self.stage_progress = 2;
 
                 log::info!(
-                    "WINIT_OHOS_PROBE stage=window active_app_ok={active_app_ok} window_app_ok={window_app_ok} module={:?} size={:?} outer={:?} scale={} safe_area={:?} theme={:?} content_rect={:?} real_window_id={:?} monitors={} primary={} current_mon={} primary_mhz={:?} popup_rejected={popup_rejected} dialog_rejected={dialog_rejected} custom_cursor={custom_cursor_ok}",
+                    "WINIT_OHOS_PROBE stage=window active_app_ok={active_app_ok} window_app_ok={window_app_ok} module={:?} size={:?} outer={:?} scale={} safe_area={:?} theme={:?} content_rect={:?} real_window_id={:?} monitors={} primary={} current_mon={} primary_mhz={:?} video_modes_count={video_modes_count} video_modes_ok={video_modes_ok} popup_rejected={popup_rejected} dialog_rejected={dialog_rejected} independent_popup_rejected={independent_popup_rejected} transfer_type={transfer_type_ok} custom_cursor={custom_cursor_ok}",
                     root.openharmony_app().module_name(),
                     root.surface_size(),
                     root.outer_size(),
@@ -596,6 +687,9 @@ mod app {
             window_id: WindowId,
             event: WindowEvent,
         ) {
+            if self.root_window.is_none() {
+                self.results.early_window_events += 1;
+            }
             match event {
                 WindowEvent::RedrawRequested => {
                     self.render_window(window_id, event_loop);
@@ -622,6 +716,7 @@ mod app {
                             log::info!(
                                 "WINIT_OHOS_PROBE stage=sub_window rendered_frames={rendered_frames} destroyed_event=true"
                             );
+                            self.results.sub_window_ok = rendered_frames == 10;
                             self.finish_all_probes(event_loop);
                         }
                     }
@@ -771,6 +866,26 @@ mod app {
                 _ => {}
             }
         }
+
+        fn device_event(
+            &mut self,
+            _event_loop: &dyn ActiveEventLoop,
+            device_id: Option<winit::event::DeviceId>,
+            event: winit::event::DeviceEvent,
+        ) {
+            log::info!("WINIT_OHOS_DEVICE_EVENT device_id={device_id:?} event={event:?}");
+        }
+    }
+
+    fn compute_sub_target_size(root: &dyn Window) -> PhysicalSize<u32> {
+        let scale = root.scale_factor().max(1.0);
+        let root_size = root.surface_size();
+        let align_up_16 = |px: u32| px.div_ceil(16) * 16;
+        let max_w = (root_size.width.saturating_sub(160) / 16 * 16).max(416);
+        let max_h = (root_size.height.saturating_sub(240) / 16 * 16).max(320);
+        let target_w = align_up_16((360.0 * scale).ceil() as u32).min(max_w);
+        let target_h = align_up_16((280.0 * scale).ceil() as u32).min(max_h);
+        PhysicalSize::new(target_w, target_h)
     }
 
     fn percentile_95(samples: &[f64]) -> f64 {

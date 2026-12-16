@@ -7,7 +7,7 @@
 //!
 #![cfg(target_env = "ohos")]
 
-mod control_flow;
+mod clipboard;
 mod cursor;
 pub mod drag_drop;
 mod event_loop;
@@ -20,14 +20,17 @@ mod ime_text;
 mod keycodes;
 mod main_wake;
 mod monitor;
+mod placement;
 pub mod plugins;
+mod pointer;
 mod resize_settle;
 mod safe_area;
 pub mod task;
 mod timer;
-mod window_lifecycle;
-mod window_status;
+mod transfer;
 
+use std::{future::Future, pin::Pin};
+use winit_core::error::OsError;
 use winit_core::event_loop::{
     ActiveEventLoop as CoreActiveEventLoop, EventLoopProvider as CoreEventLoopProvider,
 };
@@ -38,6 +41,53 @@ pub use crate::event_loop::{
     ActiveEventLoop, EventLoop, EventLoopProxy, PlatformSpecificEventLoopAttributes,
     PlatformSpecificWindowAttributes, Window,
 };
+pub use crate::transfer::DataTransferType;
+
+/// OpenHarmony-specific window creation attributes.
+pub type WindowAttributesOpenHarmony = PlatformSpecificWindowAttributes;
+
+/// Additional methods on [`winit_core::window::WindowAttributes`] that are specific to
+/// OpenHarmony.
+pub trait WindowAttributesExtOpenHarmony {
+    /// Overrides whether a non-root top-level `WindowType::Window` requests an independent
+    /// OS-level `UIAbility` window (`NativeWindowAbility`) instead of a `WindowStage` sub-window.
+    ///
+    /// By default, non-modal parentless `WindowType::Window` windows automatically request an
+    /// independent desktop window in PC/`2in1` mode and fall back to a `WindowStage` sub-window
+    /// in Phone mode. Pass `false` to explicitly request an owned child sub-window in PC mode;
+    /// pass `true` to require an independent top-level window (rejecting modal, parented, or
+    /// non-`WindowType::Window` attributes with `CreateWindowError::InvalidAttribute`).
+    fn with_independent_window(self, independent: bool) -> Self;
+
+    /// Sets the initial window background color in `0xAARRGGBB` format.
+    ///
+    /// Ignored while `transparent` is `true`, and restored when transparency is disabled.
+    fn with_background_color(self, color: Option<u32>) -> Self;
+}
+
+impl WindowAttributesExtOpenHarmony for winit_core::window::WindowAttributes {
+    fn with_independent_window(self, independent: bool) -> Self {
+        let attrs = self
+            .platform
+            .as_deref()
+            .and_then(|p| p.cast_ref::<PlatformSpecificWindowAttributes>())
+            .copied()
+            .unwrap_or_default()
+            .with_independent(independent);
+        self.with_platform_attributes(Box::new(attrs))
+    }
+
+    fn with_background_color(self, color: Option<u32>) -> Self {
+        let attrs = self
+            .platform
+            .as_deref()
+            .and_then(|p| p.cast_ref::<PlatformSpecificWindowAttributes>())
+            .copied()
+            .unwrap_or_default()
+            .with_background_color(color);
+        self.with_platform_attributes(Box::new(attrs))
+    }
+}
 
 /// Additional methods on [`EventLoop`] and `winit::event_loop::EventLoop::backend()`
 /// that are specific to OpenHarmony.
@@ -57,6 +107,53 @@ impl EventLoopExtOpenHarmony for dyn CoreEventLoopProvider + '_ {
 
 /// Additional methods on [`ActiveEventLoop`] that are specific to OpenHarmony.
 pub trait ActiveEventLoopExtOpenHarmony {
+    /// Requests one OHOS runtime permission for an explicit user action.
+    ///
+    /// Pass the full permission name, such as `ohos.permission.READ_PASTEBOARD`.
+    /// The host must register `PermissionPlugin`, declare the permission in
+    /// `module.json5` and satisfy any signing requirements.
+    ///
+    /// Returns `Ok(true)` on grant, `Ok(false)` when access was not granted,
+    /// and an error for an invalid request or a bridge failure.
+    /// The future owns the request and may run on [`task::spawn`]. This method
+    /// neither caches the grant nor accesses the protected resource.
+    fn request_permission(
+        &self,
+        permission: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, OsError>> + Send>> {
+        use plugins::permission::PermissionExt;
+        let request = self.openharmony_app().request_permission(permission);
+        Box::pin(async move {
+            let results = request
+                .await
+                .map_err(|error| OsError::new(line!(), file!(), error.reason.clone()))?;
+            let [result] = results.as_slice() else {
+                return Err(OsError::new(
+                    line!(),
+                    file!(),
+                    "Expected one OHOS permission result",
+                ));
+            };
+            let name = &result.permission;
+            match result.code {
+                0 => Ok(true),
+                -1 => Ok(false),
+                2 => Err(OsError::new(
+                    line!(),
+                    file!(),
+                    format!(
+                        "Invalid request for {name}. Check the permission name, module.json5 and signing requirements"
+                    ),
+                )),
+                code => Err(OsError::new(
+                    line!(),
+                    file!(),
+                    format!("Unexpected OHOS permission result {code} for {name}"),
+                )),
+            }
+        })
+    }
+
     /// Get the [`OpenHarmonyApp`] which was used to create this event loop.
     fn openharmony_app(&self) -> &OpenHarmonyApp;
 }
@@ -100,6 +197,35 @@ pub trait WindowExtOpenHarmony {
 
     /// Returns the OpenHarmony WindowManager window ID once resolved.
     fn real_window_id(&self) -> Option<i32>;
+
+    /// Sets the window background color in `0xAARRGGBB` format.
+    fn set_background_color(&self, color: u32);
+}
+
+impl WindowExtOpenHarmony for Window {
+    fn openharmony_app(&self) -> &OpenHarmonyApp {
+        Window::openharmony_app(self)
+    }
+
+    fn take_ime_edits(&self) -> Vec<ImeEdit> {
+        Window::take_ime_edits(self)
+    }
+
+    fn content_rect(&self) -> Rect {
+        Window::content_rect(self)
+    }
+
+    fn config(&self) -> Configuration {
+        Window::config(self)
+    }
+
+    fn real_window_id(&self) -> Option<i32> {
+        Window::real_window_id(self)
+    }
+
+    fn set_background_color(&self, color: u32) {
+        Window::set_background_color(self, color);
+    }
 }
 
 impl WindowExtOpenHarmony for dyn CoreWindow + '_ {
@@ -135,6 +261,13 @@ impl WindowExtOpenHarmony for dyn CoreWindow + '_ {
             .cast_ref::<Window>()
             .expect("Window is not backed by winit-ohos");
         window.real_window_id()
+    }
+
+    fn set_background_color(&self, color: u32) {
+        let window = self
+            .cast_ref::<Window>()
+            .expect("Window is not backed by winit-ohos");
+        window.set_background_color(color);
     }
 }
 

@@ -564,28 +564,6 @@ pub fn printable_key_pair(keycode: Keycode) -> Option<(char, char)> {
     })
 }
 
-pub fn keypad_navigation(keycode: Keycode, num_lock: bool, shift: bool) -> Option<NamedKey> {
-    use openharmony_ability::xcomponent::KeyCode::*;
-
-    if num_lock && !shift {
-        return None;
-    }
-    Some(match keycode {
-        Numpad0 => NamedKey::Insert,
-        Numpad1 => NamedKey::End,
-        Numpad2 => NamedKey::ArrowDown,
-        Numpad3 => NamedKey::PageDown,
-        Numpad4 => NamedKey::ArrowLeft,
-        Numpad5 => NamedKey::Clear,
-        Numpad6 => NamedKey::ArrowRight,
-        Numpad7 => NamedKey::Home,
-        Numpad8 => NamedKey::ArrowUp,
-        Numpad9 => NamedKey::PageUp,
-        NumpadDot => NamedKey::Delete,
-        _ => return None,
-    })
-}
-
 /// Resolves `KeyEvent::logical_key` from the OHOS keycode, optional system `unicode`, and active
 /// modifier / lock state.
 ///
@@ -599,8 +577,21 @@ pub fn resolve_logical_key(
     caps_lock: bool,
     num_lock: bool,
 ) -> Key {
-    if let Some(nav) = keypad_navigation(keycode, num_lock, shift) {
-        return Key::Named(nav);
+    if !num_lock || shift {
+        match keycode {
+            Keycode::Numpad0 => return Key::Named(NamedKey::Insert),
+            Keycode::Numpad1 => return Key::Named(NamedKey::End),
+            Keycode::Numpad2 => return Key::Named(NamedKey::ArrowDown),
+            Keycode::Numpad3 => return Key::Named(NamedKey::PageDown),
+            Keycode::Numpad4 => return Key::Named(NamedKey::ArrowLeft),
+            Keycode::Numpad5 => return Key::Named(NamedKey::Clear),
+            Keycode::Numpad6 => return Key::Named(NamedKey::ArrowRight),
+            Keycode::Numpad7 => return Key::Named(NamedKey::Home),
+            Keycode::Numpad8 => return Key::Named(NamedKey::ArrowUp),
+            Keycode::Numpad9 => return Key::Named(NamedKey::PageUp),
+            Keycode::NumpadDot => return Key::Named(NamedKey::Delete),
+            _ => {}
+        }
     }
 
     if let Some(ch) = unicode.filter(|ch| !ch.is_control()) {
@@ -667,6 +658,7 @@ pub fn resolve_key_text(
     }
     match logical_key {
         Key::Character(text) => Some(text.clone()),
+        Key::Named(NamedKey::Enter) => Some("\r".into()),
         _ => None,
     }
 }
