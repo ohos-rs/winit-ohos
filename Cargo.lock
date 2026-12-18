@@ -817,9 +817,9 @@ checksum = "42f5e15c9953c5e4ccceeb2e7382a716482c34515315f7b03532b8b4e8393d2d"
 
 [[package]]
 name = "openharmony-ability"
-version = "1.0.0-beta.8"
+version = "1.0.0-beta.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4a5e9d69ebd8ade5a901e7860862043ce6256d6ff28edd4024889402c4b2416"
+checksum = "6684afdc7f6619ea9b1c8e11c567c1a75ad594a4a086cde834bc93b7f95eabdd"
 dependencies = [
  "futures-channel",
  "log",
@@ -851,9 +851,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-accessibility"
-version = "1.0.0-beta.8"
+version = "1.0.0-beta.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "921191ea2d122be0c3c7331488d7f28fc4f0d7a4978eff98950b92fdf6a47b02"
+checksum = "8b8df3faa990505ced6adb7f14f860e073c72a8b6434c6178f692c2419742c60"
 dependencies = [
  "napi-derive-ohos",
  "napi-ohos",
@@ -862,9 +862,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-app-control"
-version = "1.0.0-beta.8"
+version = "1.0.0-beta.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccfb1ac65bd1575069c56c5a175074e4b3c7bce7a6f23a368153a7b24c46d715"
+checksum = "7f322795d0c079d747274547893b35edfd2cdf602c57d823438f93ff871fd14d"
 dependencies = [
  "futures-channel",
  "napi-derive-ohos",
@@ -874,11 +874,12 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-clipboard"
-version = "1.0.0-beta.8"
+version = "1.0.0-beta.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16ffb4e4467bf0c5c671874cb35a970ef002a41b0687508c1e6782679d4cb1be"
+checksum = "3e9b8517ed11b433f369eb183af8e4e97e2bf30d8df69cc1f6871ea2466be245"
 dependencies = [
  "napi-ohos",
+ "ohos-image-native-binding",
  "ohos-pasteboard-binding",
  "ohos-udmf-binding",
  "openharmony-ability",
@@ -887,9 +888,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-files"
-version = "1.0.0-beta.9"
+version = "1.0.0-beta.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd35af7be8257f982342eee53a84eec9e486e1c5a2cbd2f27ec72b48ec68e4c3"
+checksum = "601e63f4db683e577c1af0440705e26890be78027ce52f05cbcee3b8fa2de20a"
 dependencies = [
  "napi-derive-ohos",
  "napi-ohos",
@@ -898,9 +899,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-menu"
-version = "1.0.0-beta.8"
+version = "1.0.0-beta.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "332b5ee56a691e849ea99868ecaada9b0382b398aeb4d6ea7e399286aebf260e"
+checksum = "696b7aca417a08c20abdae3591a2fd87670d6bcf328c71e17b30297ba51ef77e"
 dependencies = [
  "crossbeam-channel",
  "napi-derive-ohos",
@@ -910,9 +911,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-notification"
-version = "1.0.0-beta.10"
+version = "1.0.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "968ee303c696e4506399d32c0524668d28bf2e968fecc06c195f5861b4f68653"
+checksum = "8053539cb03a88bbd518340d5c98efa3e29cd52c755e97f7e8c565314a141a98"
 dependencies = [
  "napi-derive-ohos",
  "napi-ohos",
@@ -921,9 +922,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-permission"
-version = "1.0.0-beta.8"
+version = "1.0.0-beta.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ae78c0a950a2316cac4a7c6b3aca1c53c65217803676bdf7d6d48a0ffccf33b"
+checksum = "07fee51408f43f271ccc14e110ffd3cc6f63316b365dd085c47ad2f05366738b"
 dependencies = [
  "napi-derive-ohos",
  "napi-ohos",
@@ -932,9 +933,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-system-state"
-version = "1.0.0-beta.10"
+version = "1.0.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "172cad4cf3e2ce76608e4d40feae40cc7f08f14cf881d22f04dda120ca9e9e49"
+checksum = "f2a3a25b0641467cf96ea1ee6e3d1209226e3ed783d50c61dd1ce6d5547ec6e0"
 dependencies = [
  "crossbeam-channel",
  "napi-derive-ohos",
@@ -944,9 +945,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-url"
-version = "1.0.0-beta.8"
+version = "1.0.0-beta.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f61bb57ad39d43c12812e74cc0deb8ce67a69cdf25f24c798c8e9be3bba4837a"
+checksum = "5aba6c647ac218a528fae0e2dda42552811b6ecedb10849c9a2f1ce52c2e7cc2"
 dependencies = [
  "napi-derive-ohos",
  "napi-ohos",
@@ -955,9 +956,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-window"
-version = "1.0.0-beta.10"
+version = "1.0.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b73ce302e296bcb6db5a3be208bcbf6ee37623bafd822d122567927a3c19ba45"
+checksum = "2c271ac2ffb6e2b9d5a008d0c0d0186dcf3ef4a4175c95f8d34e791c727708e0"
 dependencies = [
  "napi-derive-ohos",
  "napi-ohos",

@@ -9,9 +9,9 @@ Winit facade (`default-features = false` on OpenHarmony so Winit does not pull
 desktop X11/Wayland dependencies) and plug `winit-ohos` in as an external
 `EventLoopProvider` via `EventLoop::from_backend` — no Winit fork or `[patch]`
 overrides are required. Native module crates also declare the Ability and N-API
-dependencies required by `#[ability]`. Keep `openharmony-ability` at `=1.0.0-beta.8`
-(with `openharmony-ability-derive = "=1.0.0-beta.7"`) and the ArkTS `@ohos-rs/ability*`
-HAR dependencies aligned at `1.0.0-beta.8`.
+dependencies required by `#[ability]`. Keep `openharmony-ability` at `=1.0.0-beta.9`
+(with `openharmony-ability-derive = "=1.0.0-beta.7"`) and the ArkTS `@ohos-rs/ability`
+HAR at `1.0.0-beta.11` with matching `@ohos-rs/ability-plugin-*` HAR dependencies.
 
 This release targets upstream Winit `0.31.0-beta.5` from crates.io, which includes
 `EventLoop::from_backend` and `dyn`-compatible `EventLoopProvider`.
@@ -21,7 +21,7 @@ This release targets upstream Winit `0.31.0-beta.5` from crates.io, which includ
 log = "0.4"
 napi-ohos = "1.2"
 napi-derive-ohos = "1.2"
-openharmony-ability = "=1.0.0-beta.8"
+openharmony-ability = "=1.0.0-beta.9"
 winit = { version = "=0.31.0-beta.5", default-features = false }
 
 [target.'cfg(target_env = "ohos")'.dependencies]
@@ -105,7 +105,10 @@ the previous native window handle is no longer valid.
   share the event-loop timer and pause while hidden or outside the window.
 - The root window's preferred theme and `set_theme` affect the whole Ability.
   A child's initial theme cannot override the root. The host controls initial
-  root activation. Hiding a previously shown window uses minimization.
+  root visibility and activation (`with_visible(false)` on the root window does
+  not minimize the freshly launched Ability, while non-root windows defer
+  creation until shown). Hiding a previously shown window at runtime uses
+  minimization.
 - Monitor snapshots include native display positions when available. Logical
   sizes use the window display's density. A new unparented sub-window can
   target a display with `Fullscreen::Borderless(Some(monitor))`. An existing
