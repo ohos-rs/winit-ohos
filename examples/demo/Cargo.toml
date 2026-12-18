@@ -10,7 +10,7 @@ crate-type = ["cdylib"]
 [dependencies]
 winit = { version = "=0.31.0-beta.5", default-features = false }
 winit-ohos = { path = "../..", features = ["extended-plugins"] }
-openharmony-ability = "=1.0.0-beta.8"
+openharmony-ability = "=1.0.0-beta.9"
 openharmony-ability-derive = "=1.0.0-beta.7"
 napi-ohos = "1.2"
 napi-derive-ohos = "1.2"

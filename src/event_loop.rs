@@ -2425,9 +2425,15 @@ impl EventLoop {
                             } else {
                                 state.fullscreen = None;
                             }
+                            let restored = was_minimized && !state.minimized;
+                            if restored {
+                                // Restoring a minimized window from the OS taskbar/dock makes it
+                                // visible again even if it was previously hidden via
+                                // `Window::set_visible(false)`.
+                                state.shown = true;
+                            }
                             shared.sync_active(&state);
                             let occluded = state.occluded();
-                            let restored = was_minimized && !state.minimized;
                             (old_occluded != occluded, occluded, restored)
                         };
                         if changed && self.window_target.owns(id) {
@@ -3594,59 +3600,56 @@ impl Window {
             .or_else(|| u64::try_from(el.app.config().display_id).ok());
         let monitor = crate::monitor::current(display_id);
         let scale = display_scale(&el.app, monitor.as_ref());
-        let mut size = attrs
-            .surface_size
-            .map(|s| s.to_physical::<u32>(scale))
-            .unwrap_or_else(|| {
-                if root {
-                    el.windows.lock().unwrap()[&GLOBAL_WINDOW]
-                        .lock()
-                        .surface_size
-                } else {
-                    PhysicalSize::new(800, 600)
-                }
-            });
         if let Some(rules) = &attrs.positioner {
+            let size = attrs
+                .surface_size
+                .map(|s| s.to_physical::<u32>(scale))
+                .unwrap_or_else(|| {
+                    if root {
+                        el.windows.lock().unwrap()[&GLOBAL_WINDOW]
+                            .lock()
+                            .surface_size
+                    } else {
+                        PhysicalSize::new(800, 600)
+                    }
+                });
             let display = monitor
                 .and_then(|m| m.current_video_mode())
                 .map(|m| m.size());
             let (pos, constrained) = placement::place(rules, scale, size, origin, display);
             attrs.position = Some(pos.into());
             if constrained != size {
-                size = constrained;
-                attrs.surface_size = Some(size.into());
+                attrs.surface_size = Some(constrained.into());
             }
         }
 
-        let (id, initial_show, independent) = if root {
-            (GLOBAL_WINDOW, attrs.visible, false)
-        } else {
-            let offset = attrs
-                .position
-                .map(|p| p.to_physical(scale))
-                .unwrap_or_else(|| {
-                    if parent.is_some() {
-                        PhysicalPosition::default()
-                    } else {
-                        PhysicalPosition::new(100, 100)
-                    }
-                });
-            let position = placement::absolute(origin, offset);
-            let independent = ohos_attrs.independent.unwrap_or(
+        let independent = !root
+            && ohos_attrs.independent.unwrap_or(
                 parent.is_none() && attrs.window_type == WindowType::Window && !attrs.modal,
             );
-            let initial_show = attrs.visible && (!attrs.content_protected || independent);
+        let visibility = placement::initial_visibility(
+            root,
+            attrs.visible,
+            attrs.content_protected,
+            independent,
+        );
+        let id = if root {
+            GLOBAL_WINDOW
+        } else {
+            let size = placement::initial_window_size(attrs.surface_size, scale)
+                .map(|(width, height)| openharmony_ability::Size { width, height });
+            let position =
+                placement::initial_window_position(attrs.position, origin, parent.is_some(), scale)
+                    .map(|pos| openharmony_ability::WindowPosition { x: pos.x, y: pos.y });
             let id = el
                 .app
                 .create_os_window(openharmony_ability::window::WindowCreateParams {
                     name: attrs.title.clone(),
                     native_module_name: el.app.module_name(),
                     display_id: target_display.and_then(|id| i64::try_from(id).ok()),
-                    width: i32::try_from(size.width).unwrap_or(i32::MAX),
-                    height: i32::try_from(size.height).unwrap_or(i32::MAX),
-                    x: position.x,
-                    y: position.y,
-                    show: initial_show,
+                    size,
+                    position,
+                    show: visibility.create_show,
                     focus: attrs.active,
                     modal: attrs.window_type == WindowType::Dialog && attrs.modal,
                     decorations: attrs.decorations,
@@ -3665,7 +3668,7 @@ impl Window {
                         std::io::Error::other(err.to_string()),
                     ))
                 })?;
-            (WindowId::from_raw(id as usize), initial_show, independent)
+            WindowId::from_raw(id as usize)
         };
         let shared = if root {
             let shared = el
@@ -3743,13 +3746,13 @@ impl Window {
                 },
             );
             el.close_handlers.borrow_mut().insert(id, subscription);
-            if !attrs.visible {
+            if visibility.defer_materialization {
                 let mut state = window.shared.lock();
                 state.deferred_tasks = Some(Vec::new());
                 state.host_materialized = false;
             }
         }
-        window.configure(attrs, ohos_attrs, initial_show);
+        window.configure(attrs, ohos_attrs, visibility);
         Ok(window)
     }
 
@@ -3757,7 +3760,7 @@ impl Window {
         &self,
         attrs: WindowAttributes,
         ohos_attrs: PlatformSpecificWindowAttributes,
-        initial_show: bool,
+        visibility: placement::InitialVisibility,
     ) {
         let window = self;
         {
@@ -3772,7 +3775,7 @@ impl Window {
                 });
             }
             state.positioner = attrs.positioner.unwrap_or_default();
-            state.shown = attrs.visible;
+            state.shown = visibility.shown;
             state.privacy_pending = attrs.content_protected;
             state.resizable = attrs.resizable;
             state.enabled_buttons = attrs.enabled_buttons;
@@ -3789,7 +3792,7 @@ impl Window {
             self.shared.sync_active(&state);
         }
         if attrs.content_protected {
-            let show_after_privacy = self.id != GLOBAL_WINDOW && attrs.visible && !initial_show;
+            let show_after_privacy = visibility.show_after_privacy;
             let wake = self.main_wake.clone();
             window.command(
                 "protect initial content",
@@ -3825,9 +3828,12 @@ impl Window {
             if attrs.preferred_theme.is_some() {
                 window.set_theme(attrs.preferred_theme);
             }
-            if !attrs.visible {
-                window.set_visible(false);
-            }
+            // Do not minimize `GLOBAL_WINDOW` when `attrs.visible` is `false`: OpenHarmony's
+            // UIAbility already creates and displays the root window before `can_create_surfaces`
+            // runs, and minimizing it during `Window::new` hides a freshly launched Ability and
+            // blocks initial `RedrawRequested` presentation for frameworks (such as `eframe` /
+            // `wgpu`) that create hidden windows before first paint. Explicit runtime
+            // `Window::set_visible(false)` still minimizes the root window later.
         }
         if attrs.window_level != WindowLevel::Normal {
             window.set_window_level(attrs.window_level);
@@ -5375,5 +5381,40 @@ mod tests {
 
         assert_provider::<EventLoop>();
         let _ = check_boxed as fn(Box<dyn EventLoopProvider>);
+    }
+
+    #[test]
+    fn window_create_params_accepts_optional_size_and_position() {
+        let size = placement::initial_window_size(Some(PhysicalSize::new(640, 480).into()), 2.0)
+            .map(|(width, height)| openharmony_ability::Size { width, height });
+        let position = placement::initial_window_position(
+            Some(PhysicalPosition::new(-20, 40).into()),
+            PhysicalPosition::default(),
+            false,
+            2.0,
+        )
+        .map(|pos| openharmony_ability::WindowPosition { x: pos.x, y: pos.y });
+        let params = openharmony_ability::window::WindowCreateParams {
+            name: "test".into(),
+            size,
+            position,
+            ..Default::default()
+        };
+        assert_eq!(
+            params.size.as_ref().map(|s| (s.width, s.height)),
+            Some((640, 480))
+        );
+        assert_eq!(
+            params.position,
+            Some(openharmony_ability::WindowPosition { x: -20, y: 40 })
+        );
+        assert_eq!(
+            placement::initial_window_size(Some(PhysicalSize::new(0, 480).into()), 2.0),
+            None
+        );
+        assert_eq!(
+            placement::initial_window_position(None, PhysicalPosition::default(), false, 2.0),
+            None
+        );
     }
 }

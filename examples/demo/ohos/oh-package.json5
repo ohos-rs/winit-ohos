@@ -1,4 +1,7 @@
 {
   "modelVersion": "6.0.0",
-  "dependencies": {}
+  "dependencies": {},
+  "overrides": {
+    "@ohos-rs/ability": "1.0.0-beta.11"
+  }
 }
