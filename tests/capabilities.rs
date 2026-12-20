@@ -1294,4 +1294,132 @@ mod child_windows {
         assert_eq!(merge_refresh_rates([120, 60], 0), vec![60, 120]);
         assert_eq!(merge_refresh_rates([0, 0], 0), Vec::<u32>::new());
     }
+
+    #[test]
+    fn initial_window_size_omits_unspecified_or_non_positive_dims_and_clamps() {
+        assert_eq!(initial_window_size(None, 2.0), None);
+        assert_eq!(initial_window_size(Some(Size::new(0, 0).into()), 2.0), None);
+        assert_eq!(
+            initial_window_size(Some(Size::new(0, 600).into()), 2.0),
+            None
+        );
+        assert_eq!(
+            initial_window_size(Some(Size::new(800, 0).into()), 2.0),
+            None
+        );
+        assert_eq!(
+            initial_window_size(Some(LogicalSize::new(0.0, 200.0).into()), 2.0),
+            None
+        );
+        assert_eq!(
+            initial_window_size(Some(Size::new(416, 320).into()), 2.0),
+            Some((416, 320))
+        );
+        assert_eq!(
+            initial_window_size(Some(LogicalSize::new(400.0, 300.0).into()), 2.0),
+            Some((800, 600))
+        );
+        assert_eq!(
+            initial_window_size(Some(Size::new(u32::MAX, 100).into()), 1.0),
+            Some((i32::MAX, 100))
+        );
+    }
+
+    #[test]
+    fn initial_window_position_uses_system_placement_unless_parented_or_explicit() {
+        let origin = Pos::new(500, 300);
+        // Unparented without explicit position defers to OS placement.
+        assert_eq!(
+            initial_window_position(None, Pos::default(), false, 2.0),
+            None
+        );
+        // Parented child without explicit position starts at parent content origin.
+        assert_eq!(
+            initial_window_position(None, origin, true, 2.0),
+            Some(origin)
+        );
+        // Explicit positions preserve negative desktop coordinates and parent offsets.
+        assert_eq!(
+            initial_window_position(
+                Some(LogicalPosition::new(-50.0, 25.0).into()),
+                Pos::default(),
+                false,
+                2.0,
+            ),
+            Some(Pos::new(-100, 50))
+        );
+        assert_eq!(
+            initial_window_position(Some(Pos::new(40, -10).into()), origin, true, 2.0),
+            Some(Pos::new(540, 290))
+        );
+    }
+
+    #[test]
+    fn initial_visibility_keeps_root_shown_and_defers_hidden_non_root_windows() {
+        // Root window (`GLOBAL_WINDOW`) is already created and shown by the OS UIAbility:
+        // `attrs.visible = false` must NOT mark it hidden/unpresentable or defer it.
+        for requested_visible in [false, true] {
+            for content_protected in [false, true] {
+                assert_eq!(
+                    initial_visibility(true, requested_visible, content_protected, false),
+                    InitialVisibility {
+                        shown: true,
+                        create_show: true,
+                        defer_materialization: false,
+                        show_after_privacy: false,
+                    }
+                );
+            }
+        }
+
+        // Hidden non-root windows defer host materialization regardless of mode or privacy.
+        for independent in [false, true] {
+            for content_protected in [false, true] {
+                assert_eq!(
+                    initial_visibility(false, false, content_protected, independent),
+                    InitialVisibility {
+                        shown: false,
+                        create_show: false,
+                        defer_materialization: true,
+                        show_after_privacy: false,
+                    }
+                );
+            }
+        }
+
+        // Visible non-root sub-window with content protection creates hidden and shows after privacy.
+        assert_eq!(
+            initial_visibility(false, true, true, false),
+            InitialVisibility {
+                shown: true,
+                create_show: false,
+                defer_materialization: false,
+                show_after_privacy: true,
+            }
+        );
+
+        // Visible independent Ability window with content protection shows immediately.
+        assert_eq!(
+            initial_visibility(false, true, true, true),
+            InitialVisibility {
+                shown: true,
+                create_show: true,
+                defer_materialization: false,
+                show_after_privacy: false,
+            }
+        );
+
+        // Normal visible non-root windows show immediately without deferral.
+        for independent in [false, true] {
+            assert_eq!(
+                initial_visibility(false, true, false, independent),
+                InitialVisibility {
+                    shown: true,
+                    create_show: true,
+                    defer_materialization: false,
+                    show_after_privacy: false,
+                }
+            );
+        }
+    }
 }
