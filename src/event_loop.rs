@@ -14,7 +14,7 @@ use tracing::{trace, warn};
 
 use openharmony_ability::{
     arkui::arkui_input_binding::{UIInputAction, UIInputSourceType, UIInputToolType},
-    ime::KeyboardStatus,
+    ime::{EnterKey, InputType, KeyboardStatus},
     ArkUiInputEvent, AvoidAreaType, ColorMode, Configuration, Event as MainEvent, GestureEvent,
     GesturePhase as OhosGesturePhase, ImeEvent, InputEvent, KeyboardEventData,
     KeyboardInputDelivery, MouseInputData, OpenHarmonyApp, Rect, TouchInputData,
@@ -208,6 +208,8 @@ struct WindowState {
     ime_generation: u64,
     ime_reattach_needed: bool,
     ime_preedit_active: bool,
+    ime_config: (EnterKey, InputType),
+    pending_enter: Option<(DeviceId, Keycode)>,
     title: String,
     resizable: bool,
     decorations: bool,
@@ -302,6 +304,8 @@ impl SharedWindowState {
                 ime_generation: 0,
                 ime_reattach_needed: false,
                 ime_preedit_active: false,
+                ime_config: ime_configuration(window::ImeHint::NONE, ImePurpose::Normal),
+                pending_enter: None,
                 title: String::new(),
                 resizable: true,
                 decorations: true,
@@ -604,6 +608,11 @@ impl WindowState {
         !self.visible || !self.shown || self.minimized
     }
 
+    fn update_preedit(&mut self, active: bool) -> bool {
+        self.pending_enter = None;
+        std::mem::replace(&mut self.ime_preedit_active, active)
+    }
+
     fn ime_enabled(&self) -> bool {
         self.ime_capabilities.is_some() && !self.lifecycle.closed && !self.lifecycle.dropped_by_app
     }
@@ -652,12 +661,16 @@ impl EventLoop {
             return Err(EventLoopError::RecreationAttempt);
         }
 
+        Ok(Self::from_app(openharmony_app))
+    }
+
+    fn from_app(openharmony_app: OpenHarmonyApp) -> Self {
         let event_loop_proxy = Arc::new(EventLoopProxy::new(openharmony_app.clone()));
         let shared = Arc::new(SharedWindowState::new(&openharmony_app, 0, true));
         let main_wake = crate::frame::main_wake(&openharmony_app);
         let timer_wake = main_wake.clone();
 
-        Ok(Self {
+        Self {
             qos: Default::default(),
             timer: crate::timer::Timer::new(move || timer_wake.notify()),
             window_target: ActiveEventLoop {
@@ -683,7 +696,7 @@ impl EventLoop {
             input: InputState::default(),
             input_states: HashMap::new(),
             wait_started: Instant::now(),
-        })
+        }
     }
 
     pub fn window_target(&self) -> &dyn RootActiveEventLoop {
@@ -769,7 +782,7 @@ impl EventLoop {
                 }
                 match data {
                     ImeEvent::TextInputEvent(s) => {
-                        self.window_target.shared.lock().ime_preedit_active = false;
+                        self.window_target.shared.lock().update_preedit(false);
                         app.window_event(
                             &self.window_target,
                             self.current_window,
@@ -784,7 +797,10 @@ impl EventLoop {
                         );
                     }
                     ImeEvent::PreviewTextEvent { text, .. } => {
-                        self.window_target.shared.lock().ime_preedit_active = !text.is_empty();
+                        self.window_target
+                            .shared
+                            .lock()
+                            .update_preedit(!text.is_empty());
                         app.window_event(
                             &self.window_target,
                             self.current_window,
@@ -795,7 +811,7 @@ impl EventLoop {
                         );
                     }
                     ImeEvent::FinishPreviewEvent => {
-                        self.window_target.shared.lock().ime_preedit_active = false;
+                        self.window_target.shared.lock().update_preedit(false);
                         app.window_event(
                             &self.window_target,
                             self.current_window,
@@ -812,7 +828,7 @@ impl EventLoop {
                             Direction::None => None,
                         };
                         if let Some(key) = key {
-                            self.emit_synthetic_key(key, app);
+                            self.emit_ime_key(key, app);
                         }
                     }
                     ImeEvent::ExtendActionEvent(action) => {
@@ -836,7 +852,7 @@ impl EventLoop {
                                 )),
                             );
                         }
-                        self.emit_synthetic_key(key, app);
+                        self.emit_ime_key(key, app);
                         if select_all {
                             self.input.modifiers = modifiers;
                             app.window_event(
@@ -867,13 +883,15 @@ impl EventLoop {
                             event::WindowEvent::Ime(Ime::Enabled),
                         );
                     }
-                    ImeEvent::EnterEvent(_) => self.emit_synthetic_key(Keycode::Enter, app),
+                    ImeEvent::EnterEvent(_) => {
+                        self.window_target.shared.lock().pending_enter = None;
+                        self.emit_ime_key(Keycode::Enter, app);
+                    }
                     ImeEvent::ImeStatusEvent(status) => match status {
                         KeyboardStatus::Hide => {
                             let had_preedit = {
                                 let mut state = self.window_target.shared.lock();
-                                let had_preedit =
-                                    std::mem::replace(&mut state.ime_preedit_active, false);
+                                let had_preedit = state.update_preedit(false);
                                 if state.ime_capabilities.is_some() {
                                     state.ime_reattach_needed = true;
                                 }
@@ -934,28 +952,72 @@ impl EventLoop {
                     Action::Up => ElementState::Released,
                     Action::Unknown => return,
                 };
-                let device_id = Some(DeviceId::from_raw(key.device_id));
-                self.raw_key(app, device_id, key.code, state);
+                let device_id = DeviceId::from_raw(key.device_id);
+                self.raw_key(app, Some(device_id), key.code, state);
                 let repeat = self.sync_key_modifiers(key, state, app);
-                if key.ime_consumed {
-                    return;
-                }
-                if state.is_pressed() {
+                if state.is_pressed() && !key.ime_consumed {
                     let window_id = self.current_window.into_raw() as i64;
                     let should_reattach = {
                         let state = self.window_target.shared.lock();
                         state.ime_enabled() && state.focused && state.ime_reattach_needed
                     };
                     if should_reattach && self.openharmony_app.is_text_input_ready_for(window_id) {
-                        let attached =
-                            show_ime_for(&self.openharmony_app, window_id, "on key input");
+                        let attached = self.window_target.shared.show_ime(
+                            &self.openharmony_app,
+                            window_id,
+                            "on key input",
+                        );
                         self.window_target.shared.lock().ime_reattach_needed = !attached;
                     }
+                }
+
+                // Phones can consume just Enter-up and desktops just Enter-down.
+                // Wait for the matching transition before forwarding plain Enter.
+                if matches!(key.code, Keycode::Enter | Keycode::NumpadEnter) {
+                    let mut editor = self.window_target.shared.lock();
+                    let enter = (device_id, key.code);
+                    if state.is_pressed()
+                        && !key.ime_consumed
+                        && !repeat
+                        && self.input.modifiers.is_empty()
+                        && editor.ime_enabled()
+                        && !editor.ime_reattach_needed
+                    {
+                        editor.pending_enter = Some(enter);
+                        return;
+                    }
+                    if editor.pending_enter == Some(enter) {
+                        editor.pending_enter = None;
+                        drop(editor);
+                        if !key.ime_consumed {
+                            self.emit_key_event_with_unicode(
+                                key.code,
+                                ElementState::Pressed,
+                                Some(device_id),
+                                false,
+                                None,
+                                app,
+                            );
+                        }
+                    }
+                }
+
+                // Only balance presses actually delivered to the application.
+                let deliver = match state {
+                    ElementState::Pressed => !key.ime_consumed,
+                    ElementState::Released => self
+                        .input
+                        .delivered_keys
+                        .iter()
+                        .any(|(code, _)| *code == key.code),
+                };
+                if !deliver {
+                    return;
                 }
                 self.emit_key_event_with_unicode(
                     key.code,
                     state,
-                    device_id,
+                    Some(device_id),
                     repeat,
                     char::from_u32(key.unicode).filter(|ch| !ch.is_control()),
                     app,
@@ -1831,7 +1893,7 @@ impl EventLoop {
                     Keycode::ForwardDel
                 };
                 for _ in 0..count {
-                    self.emit_synthetic_key(key, app);
+                    self.emit_ime_key(key, app);
                 }
                 return;
             }
@@ -1843,9 +1905,10 @@ impl EventLoop {
         );
     }
 
-    fn emit_synthetic_key(&mut self, keycode: Keycode, app: &mut dyn ApplicationHandler) {
+    fn emit_ime_key(&mut self, keycode: Keycode, app: &mut dyn ApplicationHandler) {
         for state in [ElementState::Pressed, ElementState::Released] {
-            self.emit_key_event(keycode, state, Some(DeviceId::from_raw(0)), app);
+            // An editor action is independent of any physical key still held.
+            self.emit_key_event_with_unicode(keycode, state, None, false, None, app);
         }
     }
 
@@ -1945,23 +2008,25 @@ impl EventLoop {
             self.input.num_lock,
         );
         let text = keycodes::resolve_key_text(&logical_key, state, self.input.modifiers, unicode);
-        if state.is_pressed() {
-            if let Some(slot) = self
-                .input
-                .delivered_keys
-                .iter_mut()
-                .find(|(code, _)| *code == keycode)
-            {
-                slot.1 = logical_key.clone();
+        if device_id.is_some() {
+            if state.is_pressed() {
+                if let Some(slot) = self
+                    .input
+                    .delivered_keys
+                    .iter_mut()
+                    .find(|(code, _)| *code == keycode)
+                {
+                    slot.1 = logical_key.clone();
+                } else {
+                    self.input
+                        .delivered_keys
+                        .push((keycode, logical_key.clone()));
+                }
             } else {
                 self.input
                     .delivered_keys
-                    .push((keycode, logical_key.clone()));
+                    .retain(|(code, _)| *code != keycode);
             }
-        } else {
-            self.input
-                .delivered_keys
-                .retain(|(code, _)| *code != keycode);
         }
         app.window_event(
             &self.window_target,
@@ -2234,6 +2299,10 @@ impl EventLoop {
                 if state.lifecycle.dropped_by_app && !state.lifecycle.closed {
                     state.lifecycle.closed = true;
                     drop(state);
+                    self.window_target
+                        .close_handlers
+                        .borrow_mut()
+                        .remove(&GLOBAL_WINDOW);
                     self.clear_window_input(GLOBAL_WINDOW, app);
                     app.window_event(
                         &self.window_target,
@@ -2738,7 +2807,7 @@ impl EventLoop {
                             state.ime_enabled() && state.focused
                         };
                         if attach {
-                            let attached = show_ime_for(
+                            let attached = shared.show_ime(
                                 &self.openharmony_app,
                                 window_id,
                                 "after TextInputReadyChanged",
@@ -2749,8 +2818,7 @@ impl EventLoop {
                         let (was_enabled, had_preedit) = {
                             let mut state = shared.lock();
                             let was_enabled = state.ime_capabilities.is_some();
-                            let had_preedit =
-                                std::mem::replace(&mut state.ime_preedit_active, false);
+                            let had_preedit = state.update_preedit(false);
                             if was_enabled {
                                 state.ime_reattach_needed = true;
                             }
@@ -2960,6 +3028,9 @@ impl EventLoop {
                 let mut state = shared.lock();
                 let changed = state.focused != next;
                 state.focused = next;
+                if !next {
+                    state.pending_enter = None;
+                }
                 let emit = if claimed {
                     if changed || (next && !state.focus_emitted) {
                         state.focus_emitted = next;
@@ -2983,20 +3054,15 @@ impl EventLoop {
                     app.window_event(&self.window_target, id, event::WindowEvent::Focused(true));
                 }
                 let shared = self.window_target.windows.lock().unwrap().get(&id).cloned();
-                if let Some(shared) = shared.as_ref() {
+                if let Some(shared) = shared {
                     shared.restore_cursor_grab();
-                }
-                let should_attach = shared
-                    .as_ref()
-                    .map(|shared| {
+                    let should_attach = {
                         let state = shared.lock();
                         state.ime_enabled() && (changed || state.ime_reattach_needed)
-                    })
-                    .unwrap_or(false);
-                if should_attach && self.openharmony_app.is_text_input_ready_for(window_id) {
-                    let attached =
-                        show_ime_for(&self.openharmony_app, window_id, "after focus gained");
-                    if let Some(shared) = shared.as_ref() {
+                    };
+                    if should_attach && self.openharmony_app.is_text_input_ready_for(window_id) {
+                        let attached =
+                            shared.show_ime(&self.openharmony_app, window_id, "after focus gained");
                         shared.lock().ime_reattach_needed = !attached;
                     }
                 }
@@ -3901,26 +3967,21 @@ impl Window {
             drag_drop: el.drag_drop.clone(),
             borrowed_windows: Default::default(),
         };
+        // The root ID can be reused. Bind close requests to this owner only.
+        let weak = Arc::downgrade(&window.shared);
+        let wake = el.main_wake.clone();
+        let subscription =
+            crate::plugins::window::on_window_close_requested(id.into_raw() as i64, move || {
+                weak.upgrade()
+                    .is_some_and(|shared| shared.request_close(&wake))
+            });
+        el.close_handlers.borrow_mut().insert(id, subscription);
         // The HAR already waits for creation in requireWindow and destroy-window.
         // Enqueue initial values before the caller can submit a newer value.
-        if !root {
-            let weak = Arc::downgrade(&window.shared);
-            let wake = el.main_wake.clone();
-            let subscription = crate::plugins::window::on_window_close_requested(
-                id.into_raw() as i64,
-                move || {
-                    let Some(shared) = weak.upgrade() else {
-                        return false;
-                    };
-                    shared.request_close(&wake)
-                },
-            );
-            el.close_handlers.borrow_mut().insert(id, subscription);
-            if visibility.defer_materialization {
-                let mut state = window.shared.lock();
-                state.deferred_tasks = Some(Vec::new());
-                state.host_materialized = false;
-            }
+        if !root && visibility.defer_materialization {
+            let mut state = window.shared.lock();
+            state.deferred_tasks = Some(Vec::new());
+            state.host_materialized = false;
         }
         window.configure(attrs, ohos_attrs, visibility);
         Ok(window)
@@ -4767,7 +4828,7 @@ impl CoreWindow for Window {
         let window_id = self.id.into_raw() as i64;
         match request {
             ImeRequest::Enable(enable) => {
-                let (capabilities, data) = enable.into_raw();
+                let (capabilities, mut data) = enable.into_raw();
                 let generation = {
                     let mut state = self.shared.lock();
                     if state.ime_capabilities.is_some() {
@@ -4775,8 +4836,13 @@ impl CoreWindow for Window {
                     }
                     state.ime_generation = state.ime_generation.wrapping_add(1);
                     state.ime_capabilities = Some(capabilities);
+                    let (hint, purpose) = data
+                        .hint_and_purpose
+                        .take()
+                        .unwrap_or((window::ImeHint::NONE, ImePurpose::Normal));
+                    state.ime_config = ime_configuration(hint, purpose);
                     state.ime_reattach_needed = false;
-                    state.ime_preedit_active = false;
+                    state.update_preedit(false);
                     state.ime_surrounding = None;
                     state.ime_generation
                 };
@@ -4793,7 +4859,7 @@ impl CoreWindow for Window {
                     let focused = shared.lock().focused;
                     let attached = focused
                         && app.is_text_input_ready_for(window_id)
-                        && show_ime_for(&app, window_id, "on ImeRequest::Enable");
+                        && shared.show_ime(&app, window_id, "on ImeRequest::Enable");
                     if !attached {
                         let mut state = shared.lock();
                         if state.ime_generation == generation && state.ime_capabilities.is_some() {
@@ -4834,7 +4900,7 @@ impl CoreWindow for Window {
                     state.ime_generation = state.ime_generation.wrapping_add(1);
                     state.ime_capabilities = None;
                     state.ime_reattach_needed = false;
-                    state.ime_preedit_active = false;
+                    state.update_preedit(false);
                     state.ime_surrounding = None;
                 }
                 let app = self.app.clone();
@@ -5245,14 +5311,7 @@ fn theme(color_mode: ColorMode) -> Option<Theme> {
     }
 }
 
-fn ime_configuration(
-    hint: window::ImeHint,
-    purpose: ImePurpose,
-) -> (
-    openharmony_ability::ime::EnterKey,
-    openharmony_ability::ime::InputType,
-) {
-    use openharmony_ability::ime::{EnterKey, InputType};
+fn ime_configuration(hint: window::ImeHint, purpose: ImePurpose) -> (EnterKey, InputType) {
     use window::ImeHint;
     let input_type = match purpose {
         ImePurpose::Pin => InputType::NumberPassword,
@@ -5295,6 +5354,9 @@ fn mouse_motion(
     )
 }
 
+// IME_ERR_DETACHED and IME_ERR_CLIENT_NOT_EDITABLE.
+const STALE_IME_ERRORS: [u32; 2] = [12_800_009, 12_800_016];
+
 fn update_ime_for(
     app: &OpenHarmonyApp,
     shared: &SharedWindowState,
@@ -5303,8 +5365,9 @@ fn update_ime_for(
     data: window::ImeRequestData,
 ) {
     use openharmony_ability::ime::Rect;
-    // IME_ERR_DETACHED and IME_ERR_CLIENT_NOT_EDITABLE.
-    const STALE_IME_ERRORS: [u32; 2] = [12_800_009, 12_800_016];
+    if let Some((hint, purpose)) = data.hint_and_purpose.filter(|_| caps.hint_and_purpose()) {
+        shared.update_ime_configuration(app, window_id, ime_configuration(hint, purpose));
+    }
     let mut stale_context = None;
     if let Some(text) = data.surrounding_text.filter(|_| caps.surrounding_text()) {
         let (cursor_byte, anchor_byte) = (text.cursor(), text.anchor());
@@ -5332,21 +5395,6 @@ fn update_ime_for(
         }
     }
 
-    if let Some((hint, purpose)) = data.hint_and_purpose.filter(|_| caps.hint_and_purpose()) {
-        let (enter_key, input_type) = ime_configuration(hint, purpose);
-        match app.with_ime_for(window_id, |ime| {
-            ime.try_update_configuration(enter_key, input_type)
-        }) {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                warn!("Cannot configure OHOS IME: {error}");
-                if STALE_IME_ERRORS.contains(&error.code()) {
-                    stale_context = Some("on configure_ime");
-                }
-            }
-            Err(error) => warn!("Cannot configure OHOS IME: {error}"),
-        }
-    }
     if let Some((position, size)) = data.cursor_area.filter(|_| caps.cursor_area()) {
         let state = shared.lock();
         let position = position.to_physical::<f64>(state.scale_factor);
@@ -5382,39 +5430,81 @@ fn update_ime_for(
     if !should_attach || !app.is_text_input_ready_for(window_id) {
         return;
     }
-    let attached = attach_ime_for(app, window_id, context);
+    let attached = shared.attach_ime(app, window_id, context);
     shared.lock().ime_reattach_needed = !attached;
 }
 
-fn attach_ime_for(app: &OpenHarmonyApp, window_id: i64, context: &str) -> bool {
-    let _ = app.set_text_input_active_for(window_id, true);
-    if openharmony_ability::version::sdk_api_version() >= 26 {
-        if let Err(error) = app.with_ime_for(window_id, |ime| {
-            ime.set_consume_key_events(true);
-        }) {
-            warn!("Cannot configure OHOS IME key consumption: {error}");
+impl SharedWindowState {
+    fn update_ime_configuration(
+        &self,
+        app: &OpenHarmonyApp,
+        window_id: i64,
+        config: (EnterKey, InputType),
+    ) {
+        {
+            let mut state = self.lock();
+            if state.ime_config == config {
+                return;
+            }
+            state.ime_config = config;
+            state.pending_enter = None;
+            if !state.ime_enabled() || !state.focused || state.ime_reattach_needed {
+                return;
+            }
         }
+        // Switching to a secure keyboard can detach a live editor on phones.
+        if let Err(error) = app.try_detach_ime_for(window_id) {
+            warn!("Cannot detach OHOS IME on configuration change: {error}");
+            self.lock().ime_reattach_needed = true;
+            return;
+        }
+        let attached = self.show_ime(app, window_id, "on configuration change");
+        self.lock().ime_reattach_needed = !attached;
     }
-    if let Err(error) = app.try_attach_ime_for(window_id) {
-        warn!("Cannot attach OHOS IME {context}: {error}");
-        return false;
-    }
-    true
-}
 
-fn show_ime_for(app: &OpenHarmonyApp, window_id: i64, context: &str) -> bool {
-    if !attach_ime_for(app, window_id, context) {
-        return false;
-    }
-    match app.with_ime_for(window_id, |ime| ime.try_show_keyboard()) {
-        Ok(Ok(())) => true,
-        Ok(Err(error)) => {
-            warn!("Cannot show OHOS keyboard {context}: {error}");
-            false
+    fn attach_ime(&self, app: &OpenHarmonyApp, window_id: i64, context: &str) -> bool {
+        let _ = app.set_text_input_active_for(window_id, true);
+        // The editor reads its attributes at attach, including after a focus change.
+        let (enter_key, input_type) = self.lock().ime_config;
+        match app.with_ime_for(window_id, |ime| {
+            if openharmony_ability::version::sdk_api_version() >= 26 {
+                ime.set_consume_key_events(true);
+            }
+            ime.try_update_configuration(enter_key, input_type)
+        }) {
+            Ok(Ok(())) => {}
+            // A stale proxy is invalidated, but the binding retains the attributes.
+            Ok(Err(error)) if STALE_IME_ERRORS.contains(&error.code()) => {}
+            Ok(Err(error)) => {
+                warn!("Cannot configure OHOS IME {context}: {error}");
+                return false;
+            }
+            Err(error) => {
+                warn!("Cannot access OHOS IME {context}: {error}");
+                return false;
+            }
         }
-        Err(error) => {
-            warn!("Cannot show OHOS keyboard {context}: {error}");
-            false
+        if let Err(error) = app.try_attach_ime_for(window_id) {
+            warn!("Cannot attach OHOS IME {context}: {error}");
+            return false;
+        }
+        true
+    }
+
+    fn show_ime(&self, app: &OpenHarmonyApp, window_id: i64, context: &str) -> bool {
+        if !self.attach_ime(app, window_id, context) {
+            return false;
+        }
+        match app.with_ime_for(window_id, |ime| ime.try_show_keyboard()) {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                warn!("Cannot show OHOS keyboard {context}: {error}");
+                false
+            }
+            Err(error) => {
+                warn!("Cannot show OHOS keyboard {context}: {error}");
+                false
+            }
         }
     }
 }
@@ -5654,5 +5744,170 @@ mod tests {
         );
         assert_eq!(released.mouse_device_id, Some(DeviceId::from_raw(7)));
         assert_eq!(released.mouse_position, PhysicalPosition::new(100.0, 200.0));
+    }
+
+    #[derive(Default)]
+    struct InputRecorder {
+        keys: Vec<(ElementState, bool, Option<String>)>,
+        commits: Vec<String>,
+    }
+
+    impl ApplicationHandler for InputRecorder {
+        fn can_create_surfaces(&mut self, _: &dyn RootActiveEventLoop) {}
+
+        fn window_event(
+            &mut self,
+            _: &dyn RootActiveEventLoop,
+            _: WindowId,
+            event: event::WindowEvent,
+        ) {
+            match event {
+                event::WindowEvent::KeyboardInput {
+                    event,
+                    is_synthetic,
+                    ..
+                } => {
+                    assert!(!is_synthetic);
+                    self.keys.push((
+                        event.state,
+                        event.repeat,
+                        event.text.map(|text| text.to_string()),
+                    ));
+                }
+                event::WindowEvent::Ime(Ime::Commit(text)) => self.commits.push(text),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn ime_confirmation_and_hardware_keys_have_one_owner() {
+        use openharmony_ability::{xcomponent::EventSource, TextInputEventData};
+        use Action::{Down, Up};
+        use ElementState::{Pressed, Released};
+
+        let mut el = EventLoop::from_app(OpenHarmonyApp::new());
+        el.resumed = true;
+        el.window_target.shared.lock().ime_capabilities = Some(ImeCapabilities::default());
+
+        let key = |code, action, ime_consumed| {
+            InputEvent::ArkUi(ArkUiInputEvent::Key(KeyboardEventData {
+                code,
+                action,
+                ime_consumed,
+                device_id: 1,
+                source: EventSource::Keyboard,
+                timestamp: 0,
+                unicode: 0,
+                pressed_keys: None,
+                caps_lock: None,
+                num_lock: None,
+                response: Default::default(),
+            }))
+        };
+        let enter = |action, consumed| key(Keycode::Enter, action, consumed);
+        let confirm = || InputEvent::Ime(ImeEvent::EnterEvent(u32::from(EnterKey::Done) as i32));
+        let commit = |text: &str| {
+            InputEvent::Ime(ImeEvent::TextInputEvent(TextInputEventData {
+                text: text.into(),
+            }))
+        };
+        let mut dispatch = |events: Vec<InputEvent>| {
+            let mut recorder = InputRecorder::default();
+            for input in events {
+                el.handle_input_event(&input, &mut recorder);
+            }
+            (recorder.keys, recorder.commits)
+        };
+
+        // Desktop consumes the press. A phone may consume only the release.
+        for events in [
+            vec![enter(Down, true), confirm(), enter(Up, false)],
+            vec![enter(Down, true), enter(Up, false), confirm()],
+            vec![enter(Down, false), enter(Up, true), confirm()],
+            vec![enter(Down, false), confirm(), enter(Up, false)],
+            vec![enter(Down, false), enter(Up, false)],
+            vec![
+                key(Keycode::NumpadEnter, Down, false),
+                key(Keycode::NumpadEnter, Up, false),
+            ],
+            vec![confirm()],
+        ] {
+            let (keys, commits) = dispatch(events);
+            assert_eq!(
+                keys,
+                [(Pressed, false, Some("\r".into())), (Released, false, None)]
+            );
+            assert!(commits.is_empty());
+        }
+        // Accepting a candidate only inserts text. It must not submit the form.
+        let (keys, commits) = dispatch(vec![
+            enter(Down, false),
+            commit("a"),
+            enter(Up, false),
+            key(Keycode::Comma, Down, true),
+            key(Keycode::Comma, Up, false),
+            commit("，"),
+        ]);
+        assert!(keys.is_empty());
+        assert_eq!(commits, ["a", "，"]);
+
+        let (keys, commits) = dispatch(vec![
+            key(Keycode::A, Down, false),
+            key(Keycode::A, Down, false),
+            key(Keycode::A, Up, true),
+        ]);
+        assert_eq!(
+            keys,
+            [
+                (Pressed, false, Some("a".into())),
+                (Pressed, true, Some("a".into())),
+                (Released, false, None)
+            ]
+        );
+        assert!(commits.is_empty());
+
+        // An IME action cannot consume an unrelated physical key release.
+        let (keys, _) = dispatch(vec![
+            key(Keycode::A, Down, false),
+            InputEvent::Ime(ImeEvent::ExtendActionEvent(
+                openharmony_ability::ime::Action::SelectAll,
+            )),
+            key(Keycode::A, Up, false),
+        ]);
+        assert_eq!(
+            keys,
+            [
+                (Pressed, false, Some("a".into())),
+                (Pressed, false, None),
+                (Released, false, None),
+                (Released, false, None)
+            ]
+        );
+
+        let (keys, commits) = dispatch(vec![
+            enter(Down, false),
+            InputEvent::Ime(ImeEvent::ImeStatusEvent(KeyboardStatus::Hide)),
+            enter(Up, false),
+        ]);
+        assert!(keys.is_empty() && commits.is_empty());
+    }
+
+    #[test]
+    fn root_close_subscription_follows_the_current_owner() {
+        let mut el = EventLoop::from_app(OpenHarmonyApp::new());
+        let subscribed = |el: &EventLoop| {
+            el.window_target
+                .close_handlers
+                .borrow()
+                .contains_key(&GLOBAL_WINDOW)
+        };
+        let first = Window::new(&el.window_target, WindowAttributes::default()).unwrap();
+        assert!(subscribed(&el));
+        drop(first);
+        el.single_iteration(MainEvent::UserEvent, &mut InputRecorder::default());
+        assert!(!subscribed(&el));
+        let _second = Window::new(&el.window_target, WindowAttributes::default()).unwrap();
+        assert!(subscribed(&el));
     }
 }
