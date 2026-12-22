@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -652,12 +653,16 @@ impl EventLoop {
             return Err(EventLoopError::RecreationAttempt);
         }
 
+        Ok(Self::from_app(openharmony_app))
+    }
+
+    fn from_app(openharmony_app: OpenHarmonyApp) -> Self {
         let event_loop_proxy = Arc::new(EventLoopProxy::new(openharmony_app.clone()));
         let shared = Arc::new(SharedWindowState::new(&openharmony_app, 0, true));
         let main_wake = crate::frame::main_wake(&openharmony_app);
         let timer_wake = main_wake.clone();
 
-        Ok(Self {
+        Self {
             qos: Default::default(),
             timer: crate::timer::Timer::new(move || timer_wake.notify()),
             window_target: ActiveEventLoop {
@@ -683,7 +688,7 @@ impl EventLoop {
             input: InputState::default(),
             input_states: HashMap::new(),
             wait_started: Instant::now(),
-        })
+        }
     }
 
     pub fn window_target(&self) -> &dyn RootActiveEventLoop {
@@ -2146,6 +2151,7 @@ impl EventLoop {
     }
 
     fn single_iteration(&mut self, event: MainEvent<'_>, app: &mut dyn ApplicationHandler) {
+        let app = &mut GuardedHandler(app);
         if self.window_target.exiting() {
             self.shutdown(app);
             return;
@@ -3193,6 +3199,85 @@ impl EventLoop {
             }
             shared.request_redraw();
         }
+    }
+}
+
+/// Catch unwinds at each application callback so the backend can finish the
+/// current input sequence or synchronous close decision before returning to ArkUI.
+struct GuardedHandler<'a>(&'a mut dyn ApplicationHandler);
+
+impl GuardedHandler<'_> {
+    fn dispatch(&mut self, callback: impl FnOnce(&mut dyn ApplicationHandler)) {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| callback(self.0))) {
+            Self::report_panic(payload);
+        }
+    }
+
+    #[cold]
+    fn report_panic(payload: Box<dyn std::any::Any + Send>) {
+        // A user-defined panic payload can itself panic on drop.
+        if let Err(secondary) = catch_unwind(AssertUnwindSafe(move || {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            warn!("OHOS application callback panicked: {message}");
+        })) {
+            std::mem::forget(secondary);
+        }
+    }
+}
+
+impl ApplicationHandler for GuardedHandler<'_> {
+    fn new_events(&mut self, el: &dyn RootActiveEventLoop, cause: StartCause) {
+        self.dispatch(|app| app.new_events(el, cause));
+    }
+
+    fn resumed(&mut self, el: &dyn RootActiveEventLoop) {
+        self.dispatch(|app| app.resumed(el));
+    }
+
+    fn can_create_surfaces(&mut self, el: &dyn RootActiveEventLoop) {
+        self.dispatch(|app| app.can_create_surfaces(el));
+    }
+
+    fn proxy_wake_up(&mut self, el: &dyn RootActiveEventLoop) {
+        self.dispatch(|app| app.proxy_wake_up(el));
+    }
+
+    fn window_event(
+        &mut self,
+        el: &dyn RootActiveEventLoop,
+        id: WindowId,
+        event: event::WindowEvent,
+    ) {
+        self.dispatch(|app| app.window_event(el, id, event));
+    }
+
+    fn device_event(
+        &mut self,
+        el: &dyn RootActiveEventLoop,
+        id: Option<DeviceId>,
+        event: event::DeviceEvent,
+    ) {
+        self.dispatch(|app| app.device_event(el, id, event));
+    }
+
+    fn about_to_wait(&mut self, el: &dyn RootActiveEventLoop) {
+        self.dispatch(|app| app.about_to_wait(el));
+    }
+
+    fn suspended(&mut self, el: &dyn RootActiveEventLoop) {
+        self.dispatch(|app| app.suspended(el));
+    }
+
+    fn destroy_surfaces(&mut self, el: &dyn RootActiveEventLoop) {
+        self.dispatch(|app| app.destroy_surfaces(el));
+    }
+
+    fn memory_warning(&mut self, el: &dyn RootActiveEventLoop) {
+        self.dispatch(|app| app.memory_warning(el));
     }
 }
 
@@ -5433,6 +5518,67 @@ fn map_mouse_button(button: OhosMouseButton) -> ButtonSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_panics_preserve_key_pairs_and_close_decisions() {
+        struct Payload;
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                panic!("panic while dropping the payload");
+            }
+        }
+
+        #[derive(Default)]
+        struct App {
+            keys: Vec<ElementState>,
+            close_requested: bool,
+            turns: usize,
+        }
+
+        impl ApplicationHandler for App {
+            fn can_create_surfaces(&mut self, _: &dyn RootActiveEventLoop) {}
+
+            fn window_event(
+                &mut self,
+                _: &dyn RootActiveEventLoop,
+                _: WindowId,
+                event: event::WindowEvent,
+            ) {
+                match event {
+                    event::WindowEvent::KeyboardInput { event, .. } => {
+                        self.keys.push(event.state);
+                        if event.state.is_pressed() {
+                            std::panic::panic_any(Payload);
+                        }
+                    }
+                    event::WindowEvent::CloseRequested => {
+                        self.close_requested = true;
+                        panic!("close callback");
+                    }
+                    _ => {}
+                }
+            }
+
+            fn about_to_wait(&mut self, _: &dyn RootActiveEventLoop) {
+                self.turns += 1;
+            }
+        }
+
+        let mut el = EventLoop::from_app(OpenHarmonyApp::new());
+        el.resumed = true;
+        el.window_target.root_claimed.store(true, Ordering::Release);
+        el.window_target.shared.lock().ime_capabilities = Some(ImeCapabilities::default());
+        let mut app = App::default();
+        let action = ImeEvent::ExtendActionEvent(openharmony_ability::ime::Action::SelectAll);
+        el.single_iteration(MainEvent::Input(InputEvent::Ime(action)), &mut app);
+        assert_eq!(app.keys, [ElementState::Pressed, ElementState::Released]);
+        assert!(el.input.modifiers.is_empty());
+
+        let answer = openharmony_ability::TerminateAnswer::new();
+        el.single_iteration(MainEvent::PrepareToTerminate { answer: &answer }, &mut app);
+        assert!(app.close_requested && answer.is_prevented());
+        assert_eq!(app.turns, 2);
+    }
 
     #[test]
     fn ime_specialized_and_sensitive_fields() {
