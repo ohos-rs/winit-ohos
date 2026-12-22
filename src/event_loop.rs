@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,11 +69,43 @@ pub struct EventLoop {
     wait_started: Instant,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ActiveFinger {
+    device_id: Option<DeviceId>,
+    position: PhysicalPosition<f64>,
+}
+
+/// Pointer contacts cleared without their native release (focus loss, surface destruction).
+#[derive(Debug, Default)]
+struct ReleasedPointers {
+    primary_pointer: Option<FingerId>,
+    fingers: Vec<(i32, ActiveFinger)>,
+    mouse_buttons: Vec<OhosMouseButton>,
+    mouse_device_id: Option<DeviceId>,
+    mouse_position: PhysicalPosition<f64>,
+}
+
+impl ReleasedPointers {
+    fn take_from(input: &mut InputState) -> Self {
+        let mut fingers: Vec<_> = input.pressed_fingers.drain().collect();
+        fingers.sort_by_key(|(id, _)| *id);
+        Self {
+            primary_pointer: input.primary_pointer.take(),
+            fingers,
+            mouse_buttons: std::mem::take(&mut input.pressed_mouse_buttons),
+            mouse_device_id: input.mouse_device_id,
+            mouse_position: input.last_mouse_position,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct InputState {
     primary_pointer: Option<FingerId>,
-    pressed_fingers: HashSet<i32>,
+    /// Active touch contacts with their last reported position, so they can be cancelled.
+    pressed_fingers: HashMap<i32, ActiveFinger>,
     mouse_device_id: Option<DeviceId>,
+    last_mouse_position: PhysicalPosition<f64>,
     mouse_inside: bool,
     pressed_mouse_buttons: Vec<OhosMouseButton>,
     modifiers: ModifiersState,
@@ -89,8 +121,9 @@ impl Default for InputState {
     fn default() -> Self {
         Self {
             primary_pointer: None,
-            pressed_fingers: HashSet::new(),
+            pressed_fingers: HashMap::new(),
             mouse_device_id: None,
+            last_mouse_position: PhysicalPosition::default(),
             mouse_inside: false,
             pressed_mouse_buttons: Vec::new(),
             modifiers: ModifiersState::empty(),
@@ -186,6 +219,10 @@ struct WindowState {
     min_size: Option<PhysicalSize<u32>>,
     max_size: Option<PhysicalSize<u32>>,
     real_window_id: Option<i32>,
+    /// Cursor grab requested by the application (`Some(confined)`), re-applied on focus gain.
+    cursor_grab: Option<bool>,
+    /// Whether the native cursor lock is currently held for this window.
+    cursor_grab_active: bool,
     display_id: Option<u64>,
     display_dirty: bool,
     redraw_pending: bool,
@@ -276,6 +313,8 @@ impl SharedWindowState {
                 min_size: None,
                 max_size: None,
                 real_window_id: None,
+                cursor_grab: None,
+                cursor_grab_active: false,
                 display_id: u64::try_from(app.config().display_id).ok(),
                 display_dirty: false,
                 redraw_pending: false,
@@ -486,6 +525,40 @@ impl SharedWindowState {
                 }
             }
         });
+    }
+
+    /// Releases a held native cursor lock (focus loss, surface destruction) while remembering the
+    /// application's request so it can be restored when the window regains focus.
+    fn release_cursor_grab(&self) {
+        let real_id = {
+            let mut state = self.lock();
+            if !std::mem::take(&mut state.cursor_grab_active) {
+                return;
+            }
+            state.real_window_id
+        };
+        if let Some(id) = real_id {
+            if let Err(error) = ohos_window_manager_binding::Window::from_id(id).unlock_cursor() {
+                warn!("OHOS release cursor grab: {error}");
+            }
+        }
+    }
+
+    fn restore_cursor_grab(&self) {
+        let (confined, id) = {
+            let state = self.lock();
+            if state.cursor_grab_active || !state.presentable() {
+                return;
+            }
+            match (state.cursor_grab, state.real_window_id) {
+                (Some(confined), Some(id)) => (confined, id),
+                _ => return,
+            }
+        };
+        match ohos_window_manager_binding::Window::from_id(id).lock_cursor(confined) {
+            Ok(_) => self.lock().cursor_grab_active = true,
+            Err(error) => warn!("OHOS restore cursor grab: {error}"),
+        }
     }
 
     fn sync_active(&self, state: &WindowState) {
@@ -937,6 +1010,7 @@ impl EventLoop {
                 }
                 let position =
                     PhysicalPosition::new(f64::from(event.pointer.x), f64::from(event.pointer.y));
+                self.input.last_mouse_position = position;
                 self.ensure_mouse_entered(device_id, position, app);
                 app.window_event(
                     &self.window_target,
@@ -1348,7 +1422,17 @@ impl EventLoop {
         match action {
             TouchEvent::Down => {
                 let first_contact = self.input.pressed_fingers.is_empty();
-                let newly_pressed = self.input.pressed_fingers.insert(raw_finger_id);
+                let newly_pressed = self
+                    .input
+                    .pressed_fingers
+                    .insert(
+                        raw_finger_id,
+                        ActiveFinger {
+                            device_id,
+                            position,
+                        },
+                    )
+                    .is_none();
                 if first_contact {
                     self.input.primary_pointer = Some(finger_id);
                 }
@@ -1378,16 +1462,24 @@ impl EventLoop {
                     },
                 );
             }
-            TouchEvent::Move => app.window_event(
-                &self.window_target,
-                self.current_window,
-                event::WindowEvent::PointerMoved {
-                    device_id,
-                    primary: self.input.primary_pointer == Some(finger_id),
-                    position,
-                    source,
-                },
-            ),
+            TouchEvent::Move => {
+                if let Some(finger) = self.input.pressed_fingers.get_mut(&raw_finger_id) {
+                    *finger = ActiveFinger {
+                        device_id,
+                        position,
+                    };
+                }
+                app.window_event(
+                    &self.window_target,
+                    self.current_window,
+                    event::WindowEvent::PointerMoved {
+                        device_id,
+                        primary: self.input.primary_pointer == Some(finger_id),
+                        position,
+                        source,
+                    },
+                );
+            }
             TouchEvent::Up | TouchEvent::Cancel => {
                 let primary = self.input.primary_pointer == Some(finger_id);
                 self.input.pressed_fingers.remove(&raw_finger_id);
@@ -1567,6 +1659,7 @@ impl EventLoop {
         }
         let device_id = matched_device_id.or(self.input.mouse_device_id);
         let position = PhysicalPosition::new(mouse_event.x as f64, mouse_event.y as f64);
+        self.input.last_mouse_position = position;
         if mouse_event.action == OhosMouseAction::Move && mouse_event.buttons_pressed == Some(false)
         {
             if let Some(shared) = self.current_window_state() {
@@ -1669,14 +1762,7 @@ impl EventLoop {
                 state,
                 position,
                 primary: true,
-                button: match button {
-                    OhosMouseButton::LeftButton => ButtonSource::Mouse(MouseButton::Left),
-                    OhosMouseButton::RightButton => ButtonSource::Mouse(MouseButton::Right),
-                    OhosMouseButton::MiddleButton => ButtonSource::Mouse(MouseButton::Middle),
-                    OhosMouseButton::BackButton => ButtonSource::Mouse(MouseButton::Back),
-                    OhosMouseButton::ForwardButton => ButtonSource::Mouse(MouseButton::Forward),
-                    OhosMouseButton::NoneButton => ButtonSource::Unknown(0),
-                },
+                button: map_mouse_button(button),
                 is_macos_activation_click: false,
             },
         );
@@ -1963,11 +2049,66 @@ impl EventLoop {
         }
     }
 
-    fn clear_window_input(&mut self, id: WindowId) {
-        if self.current_window == id {
-            self.input = InputState::default();
-        }
+    fn clear_window_input(&mut self, id: WindowId, app: &mut dyn ApplicationHandler) {
+        let released = if self.current_window == id {
+            Some(ReleasedPointers::take_from(&mut std::mem::take(
+                &mut self.input,
+            )))
+        } else {
+            self.input_states
+                .get_mut(&id)
+                .map(ReleasedPointers::take_from)
+        };
         self.input_states.remove(&id);
+        let shared = self.window_target.windows.lock().unwrap().get(&id).cloned();
+        if let Some(shared) = shared {
+            shared.release_cursor_grab();
+        }
+        if let Some(released) = released {
+            self.emit_released_pointers(id, released, app);
+        }
+    }
+
+    /// Delivers synthetic touch cancellation (`PointerLeft` without `PointerButton::Released`)
+    /// and mouse button releases (`PointerButton::Released`) for contacts cleared without a native
+    /// release, so applications never keep a stuck press.
+    fn emit_released_pointers(
+        &mut self,
+        id: WindowId,
+        released: ReleasedPointers,
+        app: &mut dyn ApplicationHandler,
+    ) {
+        if !self.window_target.owns(id) {
+            return;
+        }
+        for (raw_finger_id, finger) in released.fingers {
+            let finger_id = FingerId::from_raw(usize::try_from(raw_finger_id).unwrap_or(0));
+            let primary = released.primary_pointer == Some(finger_id);
+            app.window_event(
+                &self.window_target,
+                id,
+                event::WindowEvent::PointerLeft {
+                    device_id: finger.device_id,
+                    primary,
+                    position: Some(finger.position),
+                    kind: PointerKind::Touch(finger_id),
+                },
+            );
+        }
+        for button in released.mouse_buttons {
+            app.window_event(
+                &self.window_target,
+                id,
+                event::WindowEvent::PointerButton {
+                    device_id: released.mouse_device_id,
+                    state: ElementState::Released,
+                    position: released.mouse_position,
+                    primary: true,
+                    button: map_mouse_button(button),
+                    is_macos_activation_click: false,
+                },
+            );
+        }
     }
 
     fn close_window(&mut self, id: WindowId, app: &mut dyn ApplicationHandler) {
@@ -1999,7 +2140,7 @@ impl EventLoop {
             .discard_window(id);
         shared.geometry.cancel();
         crate::drag_drop::cancel_outgoing(Some(id));
-        self.clear_window_input(id);
+        self.clear_window_input(id, app);
         app.window_event(&self.window_target, id, event::WindowEvent::Destroyed);
         self.window_target.windows.lock().unwrap().remove(&id);
     }
@@ -2093,7 +2234,7 @@ impl EventLoop {
                 if state.lifecycle.dropped_by_app && !state.lifecycle.closed {
                     state.lifecycle.closed = true;
                     drop(state);
-                    self.clear_window_input(GLOBAL_WINDOW);
+                    self.clear_window_input(GLOBAL_WINDOW, app);
                     app.window_event(
                         &self.window_target,
                         GLOBAL_WINDOW,
@@ -2250,9 +2391,10 @@ impl EventLoop {
                     let mut state = shared.lock();
                     if state.presentable() && state.resize_settle.active(Instant::now()) {
                         state.redraw_pending = true;
-                        if shared.frame.healthy() {
-                            shared.frame.request_frame();
-                        }
+                    }
+                    // Arm the next VSync only now that the frame is done (see `begin_redraw`).
+                    if state.presentable() && state.redraw_pending && shared.frame.healthy() {
+                        shared.frame.request_frame();
                     }
                 }
             }
@@ -2566,7 +2708,7 @@ impl EventLoop {
                     .lock()
                     .unwrap()
                     .discard_window(id);
-                self.clear_window_input(id);
+                self.clear_window_input(id, app);
                 if dropped {
                     self.close_window(id, app);
                 } else {
@@ -2751,7 +2893,7 @@ impl EventLoop {
             shared.geometry.cancel();
             drop(state);
             shared.frame.detach_surface();
-            self.clear_window_input(id);
+            self.clear_window_input(id, app);
         }
         self.qos.set(false);
         self.suspend(app);
@@ -2841,6 +2983,9 @@ impl EventLoop {
                     app.window_event(&self.window_target, id, event::WindowEvent::Focused(true));
                 }
                 let shared = self.window_target.windows.lock().unwrap().get(&id).cloned();
+                if let Some(shared) = shared.as_ref() {
+                    shared.restore_cursor_grab();
+                }
                 let should_attach = shared
                     .as_ref()
                     .map(|shared| {
@@ -2865,16 +3010,22 @@ impl EventLoop {
                     input.map(|input| {
                         input.pressed_keys.clear();
                         let delivered = std::mem::take(&mut input.delivered_keys);
+                        let pointers = ReleasedPointers::take_from(input);
                         input.axis_pinch_scale = None;
                         let had_modifiers =
                             !input.modifiers.is_empty() || !input.modifier_keys.is_empty();
                         input.modifiers = ModifiersState::empty();
                         input.modifier_keys = ModifiersKeys::empty();
-                        (delivered, had_modifiers)
+                        (delivered, pointers, had_modifiers)
                     })
                 };
+                let shared = self.window_target.windows.lock().unwrap().get(&id).cloned();
+                if let Some(shared) = shared {
+                    shared.release_cursor_grab();
+                }
                 if emit && self.window_target.owns(id) {
-                    if let Some((delivered, had_modifiers)) = release {
+                    if let Some((delivered, pointers, had_modifiers)) = release {
+                        self.emit_released_pointers(id, pointers, app);
                         for (keycode, logical_key) in delivered {
                             app.window_event(
                                 &self.window_target,
@@ -3094,42 +3245,60 @@ impl EventLoopProvider for EventLoop {
 impl EventLoopExtRegister for EventLoop {
     fn register_app(self: Box<Self>, app: Box<dyn ApplicationHandler>) {
         let host = self.openharmony_app.clone();
+        let wake_app = host.clone();
         let mut running = Some((*self, app));
         host.run_loop(move |event| {
             let Some((backend, app)) = running.as_mut() else {
                 return;
             };
-            backend.window_target.main_wake.begin_turn();
+            // Ends the wake turn even if the handler unwinds, so `in_turn` can never stick.
+            struct WakeTurn<'a> {
+                wake: Arc<crate::main_wake::MainWake>,
+                app: &'a OpenHarmonyApp,
+                closing: bool,
+            }
+            impl Drop for WakeTurn<'_> {
+                fn drop(&mut self) {
+                    crate::frame::end_wake_turn(&self.wake, self.app, !self.closing);
+                }
+            }
+            let wake = backend.window_target.main_wake.clone();
+            wake.begin_turn();
+            let mut turn = WakeTurn {
+                wake,
+                app: &wake_app,
+                closing: false,
+            };
             let destroyed = matches!(event, MainEvent::Destroy);
             backend.single_iteration(event, app.as_mut());
-            if !backend.window_target.exiting() {
-                return;
+            if backend.window_target.exiting() {
+                // System teardown already owns the Ability lifecycle. Only an explicit
+                // application exit requests the host's process-termination command.
+                if !destroyed {
+                    let bridge = backend.openharmony_app.bridge();
+                    crate::task::spawn(async move {
+                        use crate::plugins::app_control::{
+                            AppControlBridgePlugin, TerminateRequest, TerminateResponse,
+                        };
+                        let result = async {
+                            bridge?
+                                .call_sync_from_worker::<
+                                    AppControlBridgePlugin,
+                                    TerminateRequest,
+                                    TerminateResponse,
+                                >("terminate", TerminateRequest { code: 0 })
+                                .await
+                        }
+                        .await;
+                        if let Err(error) = result {
+                            warn!("OHOS terminate: {error}");
+                        }
+                    });
+                }
+                // The Ability keeps its callback. Release the timer and window table too.
+                running.take();
             }
-            // System teardown already owns the Ability lifecycle. Only an explicit
-            // application exit requests the host's process-termination command.
-            if !destroyed {
-                let bridge = backend.openharmony_app.bridge();
-                crate::task::spawn(async move {
-                    use crate::plugins::app_control::{
-                        AppControlBridgePlugin, TerminateRequest, TerminateResponse,
-                    };
-                    let result = async {
-                        bridge?
-                            .call_sync_from_worker::<
-                                AppControlBridgePlugin,
-                                TerminateRequest,
-                                TerminateResponse,
-                            >("terminate", TerminateRequest { code: 0 })
-                            .await
-                    }
-                    .await;
-                    if let Err(error) = result {
-                        warn!("OHOS terminate: {error}");
-                    }
-                });
-            }
-            // The Ability keeps its callback. Release the timer and window table too.
-            running.take();
+            turn.closing = destroyed || running.is_none();
         });
     }
 }
@@ -3695,6 +3864,7 @@ impl Window {
                     }
                 }
                 drop(state);
+                shared.release_cursor_grab();
                 el.windows
                     .lock()
                     .unwrap()
@@ -4754,6 +4924,15 @@ impl CoreWindow for Window {
             CursorGrabMode::Confined => window.lock_cursor(true),
             CursorGrabMode::Locked => window.lock_cursor(false),
         };
+        if result.is_ok() {
+            let mut state = self.shared.lock();
+            state.cursor_grab = match mode {
+                CursorGrabMode::None => None,
+                CursorGrabMode::Confined => Some(true),
+                CursorGrabMode::Locked => Some(false),
+            };
+            state.cursor_grab_active = state.cursor_grab.is_some();
+        }
         result.map_err(|error| {
             RequestError::Os(OsError::new(
                 line!(),
@@ -5240,6 +5419,17 @@ fn show_ime_for(app: &OpenHarmonyApp, window_id: i64, context: &str) -> bool {
     }
 }
 
+fn map_mouse_button(button: OhosMouseButton) -> ButtonSource {
+    match button {
+        OhosMouseButton::LeftButton => ButtonSource::Mouse(MouseButton::Left),
+        OhosMouseButton::RightButton => ButtonSource::Mouse(MouseButton::Right),
+        OhosMouseButton::MiddleButton => ButtonSource::Mouse(MouseButton::Middle),
+        OhosMouseButton::BackButton => ButtonSource::Mouse(MouseButton::Back),
+        OhosMouseButton::ForwardButton => ButtonSource::Mouse(MouseButton::Forward),
+        OhosMouseButton::NoneButton => ButtonSource::Unknown(0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5416,5 +5606,53 @@ mod tests {
             placement::initial_window_position(None, PhysicalPosition::default(), false, 2.0),
             None
         );
+    }
+
+    #[test]
+    fn released_pointers_drains_and_sorts_contacts_for_synthetic_release() {
+        let mut input = InputState::default();
+        let primary_id = FingerId::from_raw(2);
+        input.primary_pointer = Some(primary_id);
+        input.pressed_fingers.insert(
+            5,
+            ActiveFinger {
+                device_id: Some(DeviceId::from_raw(10)),
+                position: PhysicalPosition::new(30.0, 40.0),
+            },
+        );
+        input.pressed_fingers.insert(
+            2,
+            ActiveFinger {
+                device_id: Some(DeviceId::from_raw(10)),
+                position: PhysicalPosition::new(10.0, 20.0),
+            },
+        );
+        input.mouse_device_id = Some(DeviceId::from_raw(7));
+        input.last_mouse_position = PhysicalPosition::new(100.0, 200.0);
+        input.pressed_mouse_buttons =
+            vec![OhosMouseButton::LeftButton, OhosMouseButton::RightButton];
+
+        let released = ReleasedPointers::take_from(&mut input);
+        assert!(input.pressed_fingers.is_empty());
+        assert!(input.primary_pointer.is_none());
+        assert!(input.pressed_mouse_buttons.is_empty());
+        assert_eq!(released.primary_pointer, Some(primary_id));
+        assert_eq!(
+            released
+                .fingers
+                .iter()
+                .map(|(id, f)| (*id, f.position))
+                .collect::<Vec<_>>(),
+            vec![
+                (2, PhysicalPosition::new(10.0, 20.0)),
+                (5, PhysicalPosition::new(30.0, 40.0)),
+            ]
+        );
+        assert_eq!(
+            released.mouse_buttons,
+            vec![OhosMouseButton::LeftButton, OhosMouseButton::RightButton]
+        );
+        assert_eq!(released.mouse_device_id, Some(DeviceId::from_raw(7)));
+        assert_eq!(released.mouse_position, PhysicalPosition::new(100.0, 200.0));
     }
 }

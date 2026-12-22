@@ -47,10 +47,29 @@ struct AppState {
     deliveries: HashMap<i64, FrameInputDelivery>,
     delivery_calls: usize,
     fail: Option<FrameInputDelivery>,
+    fail_main_thread: bool,
+    fail_dispatch: bool,
+    main_thread_tasks: VecDeque<Box<dyn FnOnce() + Send + 'static>>,
 }
 
 #[derive(Clone, Default)]
 pub struct OpenHarmonyApp(Arc<Mutex<AppState>>);
+
+pub struct MainThreadScheduler(Arc<Mutex<AppState>>);
+
+impl MainThreadScheduler {
+    pub fn dispatch<F>(&self, task: F) -> Result<(), &'static str>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let mut state = self.0.lock().unwrap();
+        if state.fail_dispatch {
+            return Err("dispatch failed");
+        }
+        state.main_thread_tasks.push_back(Box::new(task));
+        Ok(())
+    }
+}
 
 impl OpenHarmonyApp {
     pub fn set_frame_input_delivery_for(
@@ -69,6 +88,22 @@ impl OpenHarmonyApp {
 
     pub fn create_waker(&self) -> Waker {
         Waker
+    }
+
+    pub fn main_thread(&self) -> Result<MainThreadScheduler, &'static str> {
+        if self.0.lock().unwrap().fail_main_thread {
+            return Err("bridge unavailable");
+        }
+        Ok(MainThreadScheduler(self.0.clone()))
+    }
+
+    fn run_main_thread_tasks(&self) -> usize {
+        let tasks: Vec<_> = self.0.lock().unwrap().main_thread_tasks.drain(..).collect();
+        let count = tasks.len();
+        for task in tasks {
+            task();
+        }
+        count
     }
 
     fn delivery(&self, id: i64) -> Option<FrameInputDelivery> {
@@ -357,8 +392,8 @@ fn begin_redraw_hints_ltpo_rate_then_cooldown_resets_it() {
             expected: 120,
         }]
     );
-    // Pre-arms next VSync tick during begin_redraw.
-    assert_eq!(receiver(1).lock().unwrap().callbacks.len(), 1);
+    // Does not pre-arm next VSync tick during begin_redraw; continuous redraws arm after the frame.
+    assert_eq!(receiver(1).lock().unwrap().callbacks.len(), 0);
     assert_eq!(
         mock_window(0).lock().unwrap().timestamps,
         vec![10_000_000_000 + 8_333_333 + 8_333_333 / 2]
@@ -451,19 +486,41 @@ fn detach_and_deactivate_release_window_and_clear_boost() {
 }
 
 #[test]
-fn main_wake_coalesces_notifications_until_begin_turn() {
-    let wake = main_wake::MainWake::default();
+fn end_wake_turn_defers_to_main_thread_and_falls_back_on_bridge_error() {
+    let app = OpenHarmonyApp::default();
+    let wake = Arc::new(main_wake::MainWake::default());
     let count = Arc::new(AtomicUsize::new(0));
     let counter = count.clone();
     wake.set_waker(move || {
         counter.fetch_add(1, Ordering::Relaxed);
     });
+
+    // Between turns, notifies are coalesced immediately.
     wake.notify();
     wake.notify();
     assert_eq!(count.load(Ordering::Relaxed), 1);
+
+    // During a turn, notifies defer until end_wake_turn dispatches a single main-thread task.
     wake.begin_turn();
     wake.notify();
+    wake.notify();
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    frame::end_wake_turn(&wake, &app, true);
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert_eq!(app.run_main_thread_tasks(), 1);
     assert_eq!(count.load(Ordering::Relaxed), 2);
+
+    // If bridge main_thread dispatch is unavailable, fallback wakes directly only when allowed.
+    app.0.lock().unwrap().fail_main_thread = true;
+    wake.begin_turn();
+    wake.notify();
+    frame::end_wake_turn(&wake, &app, false);
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+
+    wake.begin_turn();
+    wake.notify();
+    frame::end_wake_turn(&wake, &app, true);
+    assert_eq!(count.load(Ordering::Relaxed), 3);
 }
 
 #[test]
