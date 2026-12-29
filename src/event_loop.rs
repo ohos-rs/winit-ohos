@@ -223,8 +223,10 @@ struct WindowState {
     max_size: Option<PhysicalSize<u32>>,
     real_window_id: Option<i32>,
     /// Cursor grab requested by the application (`Some(confined)`), re-applied on focus gain.
+    #[cfg(feature = "api-23")]
     cursor_grab: Option<bool>,
     /// Whether the native cursor lock is currently held for this window.
+    #[cfg(feature = "api-23")]
     cursor_grab_active: bool,
     display_id: Option<u64>,
     display_dirty: bool,
@@ -318,7 +320,9 @@ impl SharedWindowState {
                 min_size: None,
                 max_size: None,
                 real_window_id: None,
+                #[cfg(feature = "api-23")]
                 cursor_grab: None,
+                #[cfg(feature = "api-23")]
                 cursor_grab_active: false,
                 display_id: u64::try_from(app.config().display_id).ok(),
                 display_dirty: false,
@@ -389,9 +393,21 @@ impl SharedWindowState {
                 let client = client?;
                 match &cursor {
                     Cursor::Icon(icon) => {
-                        client
-                            .set_cursor_icon(id, crate::cursor::style(*icon))
-                            .await
+                        let style = crate::cursor::style(*icon);
+                        #[cfg(feature = "api-23")]
+                        if crate::features::ApiCapabilities::current().api23 {
+                            let real_window_id =
+                                shared.lock().real_window_id.filter(|&rid| rid > 0);
+                            if let Some(real_id) = real_window_id {
+                                if client
+                                    .set_cursor_icon_sync(i64::from(real_id), style)
+                                    .is_ok()
+                                {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        client.set_cursor_icon(id, style).await
                     }
                     Cursor::Custom(custom) => {
                         let image = &custom.0.cast_ref::<crate::cursor::ImageCursor>().unwrap().0;
@@ -534,6 +550,7 @@ impl SharedWindowState {
 
     /// Releases a held native cursor lock (focus loss, surface destruction) while remembering the
     /// application's request so it can be restored when the window regains focus.
+    #[cfg(feature = "api-23")]
     fn release_cursor_grab(&self) {
         let real_id = {
             let mut state = self.lock();
@@ -549,6 +566,10 @@ impl SharedWindowState {
         }
     }
 
+    #[cfg(not(feature = "api-23"))]
+    fn release_cursor_grab(&self) {}
+
+    #[cfg(feature = "api-23")]
     fn restore_cursor_grab(&self) {
         let (confined, id) = {
             let state = self.lock();
@@ -565,6 +586,9 @@ impl SharedWindowState {
             Err(error) => warn!("OHOS restore cursor grab: {error}"),
         }
     }
+
+    #[cfg(not(feature = "api-23"))]
+    fn restore_cursor_grab(&self) {}
 
     fn sync_active(&self, state: &WindowState) {
         let active = state.presentable();
@@ -5057,36 +5081,46 @@ impl CoreWindow for Window {
     }
 
     fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), RequestError> {
-        if openharmony_ability::sdk_api_version() < 22 {
-            return Err(RequestError::NotSupported(NotSupportedError::new(
-                "cursor grab requires OHOS API 22+",
-            )));
-        }
-        let id = self.shared.lock().real_window_id.ok_or_else(|| {
-            RequestError::NotSupported(NotSupportedError::new("OHOS window id is not ready"))
-        })?;
-        let window = ohos_window_manager_binding::Window::from_id(id);
-        let result = match mode {
-            CursorGrabMode::None => window.unlock_cursor(),
-            CursorGrabMode::Confined => window.lock_cursor(true),
-            CursorGrabMode::Locked => window.lock_cursor(false),
-        };
-        if result.is_ok() {
-            let mut state = self.shared.lock();
-            state.cursor_grab = match mode {
-                CursorGrabMode::None => None,
-                CursorGrabMode::Confined => Some(true),
-                CursorGrabMode::Locked => Some(false),
+        #[cfg(feature = "api-23")]
+        {
+            if !crate::features::ApiCapabilities::current().api23 {
+                return Err(RequestError::NotSupported(NotSupportedError::new(
+                    "cursor grab requires OHOS API 23+",
+                )));
+            }
+            let id = self.shared.lock().real_window_id.ok_or_else(|| {
+                RequestError::NotSupported(NotSupportedError::new("OHOS window id is not ready"))
+            })?;
+            let window = ohos_window_manager_binding::Window::from_id(id);
+            let result = match mode {
+                CursorGrabMode::None => window.unlock_cursor(),
+                CursorGrabMode::Confined => window.lock_cursor(true),
+                CursorGrabMode::Locked => window.lock_cursor(false),
             };
-            state.cursor_grab_active = state.cursor_grab.is_some();
+            if result.is_ok() {
+                let mut state = self.shared.lock();
+                state.cursor_grab = match mode {
+                    CursorGrabMode::None => None,
+                    CursorGrabMode::Confined => Some(true),
+                    CursorGrabMode::Locked => Some(false),
+                };
+                state.cursor_grab_active = state.cursor_grab.is_some();
+            }
+            result.map_err(|error| {
+                RequestError::Os(OsError::new(
+                    line!(),
+                    file!(),
+                    std::io::Error::other(error.to_string()),
+                ))
+            })
         }
-        result.map_err(|error| {
-            RequestError::Os(OsError::new(
-                line!(),
-                file!(),
-                std::io::Error::other(error.to_string()),
-            ))
-        })
+        #[cfg(not(feature = "api-23"))]
+        {
+            let _ = mode;
+            Err(RequestError::NotSupported(NotSupportedError::new(
+                "cursor grab requires the api-23 feature and OHOS API 23+",
+            )))
+        }
     }
 
     fn set_cursor_visible(&self, visible: bool) {
@@ -5548,7 +5582,8 @@ impl SharedWindowState {
         // The editor reads its attributes at attach, including after a focus change.
         let (enter_key, input_type) = self.lock().ime_config;
         match app.with_ime_for(window_id, |ime| {
-            if openharmony_ability::version::sdk_api_version() >= 26 {
+            #[cfg(feature = "api-26")]
+            if crate::features::ApiCapabilities::current().api26 {
                 ime.set_consume_key_events(true);
             }
             ime.try_update_configuration(enter_key, input_type)

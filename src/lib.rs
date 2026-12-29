@@ -5,6 +5,25 @@
 //! `#[ability]` initializer and plug it into upstream Winit via
 //! `winit::event_loop::EventLoop::from_backend(Box::new(backend))`.
 //!
+//! # API Tier Features
+//!
+//! By default (or with the explicit `api-20` alias), this crate targets the
+//! OpenHarmony **API 20** (`HarmonyOS 6.0.0(20)`) baseline so compiled libraries
+//! load on API 20+ devices without referencing higher-version NDK symbols.
+//! Cumulative Cargo features opt into native higher-API enhancements:
+//!
+//! - `api-20` (default baseline, [`MIN_API`] `= 20`): full window lifecycle,
+//!   multi-window, VSync, display, keyboard/mouse/touch/stylus/drag, base IME,
+//!   clipboard, and ArkTS cursor bridge.
+//! - `api-23` ([`MIN_API`] `= 23`): adds native cursor grab (`lock_cursor` /
+//!   `unlock_cursor`), native multimodal pointer style/visibility fast paths
+//!   with ArkTS fallback, and native ArkUI axis existence queries.
+//! - `api-26` ([`MIN_API`] `= 26`): implies `api-23` and adds native IME
+//!   hardware-key consumption configuration (`OH_TextConfig_SetConsumeKeyEvents`).
+//!
+//! Call [`api_capabilities`] at runtime to inspect the compiled tier
+//! intersected with the running device's SDK API level.
+//!
 #![cfg(target_env = "ohos")]
 
 mod clipboard;
@@ -12,6 +31,7 @@ mod cursor;
 pub mod drag_drop;
 mod event_loop;
 pub mod events;
+mod features;
 pub mod file_access;
 mod frame;
 mod frame_request;
@@ -41,6 +61,7 @@ pub use crate::event_loop::{
     ActiveEventLoop, EventLoop, EventLoopProxy, PlatformSpecificEventLoopAttributes,
     PlatformSpecificWindowAttributes, Window,
 };
+pub use crate::features::{api_capabilities, ApiCapabilities, MIN_API};
 pub use crate::transfer::DataTransferType;
 
 /// OpenHarmony-specific window creation attributes.

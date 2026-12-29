@@ -9,6 +9,17 @@ description = "Winit's OpenHarmony backend"
 
 [features]
 default = []
+api-20 = []
+api-23 = [
+  "api-20",
+  "openharmony-ability/api-22",
+  "openharmony-ability-plugin-window/api-22",
+  "ohos-window-manager-binding/api-22",
+]
+api-26 = [
+  "api-23",
+  "openharmony-ability/api-26",
+]
 native-vsync = []
 plugin-window = []
 extended-plugins = [
@@ -31,10 +42,10 @@ openharmony-ability = { version = "=1.0.0-beta.9", features = [
   "mouse",
   "drag",
   "stylus",
-  "api-26",
+  "api-20",
 ] }
 openharmony-ability-derive = "=1.0.0-beta.7"
-openharmony-ability-plugin-window = "=1.0.0-beta.11"
+openharmony-ability-plugin-window = { version = "=1.0.0-beta.11", features = ["api-20"] }
 
 futures-executor = { version = "0.3", features = ["thread-pool"] }
 futures-channel = "0.3"
@@ -46,7 +57,7 @@ openharmony-ability-plugin-files = "=1.0.0-beta.10"
 openharmony-ability-plugin-app-control = "=1.0.0-beta.9"
 ohos-native-window-binding = { version = "0.3.5", features = ["api-13"] }
 ohos-qos-binding = "0.2.5"
-ohos-window-manager-binding = { version = "0.2", features = ["api-22"] }
+ohos-window-manager-binding = { version = "0.2", features = ["api-20"] }
 
 ohos-display-binding = { version = "0.2.1", features = ["api-20"] }
 ohos-vsync-binding = { version = "0.3.2", default-features = false, features = [

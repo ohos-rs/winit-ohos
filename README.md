@@ -264,6 +264,32 @@ can run on a worker.
 
 ## Features
 
+### API tier features
+
+By default, `winit-ohos` targets the **API 20** (`HarmonyOS 6.0.0(20)`) baseline so
+compiled native libraries load on API 20+ devices and emulators without referencing
+higher-version NDK symbols. Cumulative Cargo features opt into native enhancements
+that raise the minimum supported runtime API level (`winit_ohos::MIN_API`):
+
+- `api-20` (default baseline, `MIN_API = 20`, `compatibleSdkVersion = "6.0.0(20)"`):
+  explicit alias for the default API 20 baseline covering window lifecycle,
+  multi-window, NativeVSync, multi-monitor layout, keyboard/mouse/touch/stylus/drag,
+  base IME, clipboard, and ArkTS cursor bridge.
+- `api-23` (`MIN_API = 23`, `compatibleSdkVersion = "6.1.0(23)"`): implies `api-20`
+  and enables native cursor grab (`Window::set_cursor_grab` via
+  `OH_WindowManager_LockCursor` / `UnlockCursor`), native multimodal cursor style
+  and visibility fast paths (`OH_Input_SetPointerStyle` /
+  `OH_Input_SetPointerVisible`, with automatic ArkTS bridge fallback), and native
+  ArkUI scroll/touchpad axis queries (`OH_ArkUI_AxisEvent_HasAxis`).
+- `api-26` (`MIN_API = 26`, `compatibleSdkVersion = "26.0.0"`): implies `api-23`
+  and enables native IME hardware-key consumption configuration
+  (`OH_TextConfig_SetConsumeKeyEvents`).
+
+Call `winit_ohos::api_capabilities()` at runtime to inspect the compiled tier
+intersected with the running device's `OH_GetSdkApiVersion()` level (`ApiCapabilities`).
+
+### Other features
+
 - NativeVSync (API 20+, with XComponent fallback) is enabled by default for frame
   callbacks; callbacks stay on the Ability UI thread and delivery stops when idle or
   hidden. `native-vsync` is retained as a backward-compatible no-op feature.
@@ -273,7 +299,7 @@ Enable optional backend features directly on the `winit-ohos` dependency:
 
 ```toml
 [target.'cfg(target_env = "ohos")'.dependencies]
-winit-ohos = { version = "=0.31.0-beta.5", features = ["extended-plugins"] }
+winit-ohos = { version = "=0.31.0-beta.5", features = ["api-23", "extended-plugins"] }
 ```
 
 ## Platform plugins
