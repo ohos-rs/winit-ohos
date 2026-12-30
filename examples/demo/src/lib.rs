@@ -11,19 +11,20 @@ mod app {
     use winit::cursor::{Cursor, CustomCursorSource};
     use winit::data_transfer::{TransferType, TypeHint};
     use winit::dpi::{PhysicalPosition, PhysicalSize};
-    use winit::error::CreateWindowError;
+    use winit::error::{CreateWindowError, RequestError};
     use winit::event::{ElementState, StartCause, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
     use winit::icon::RgbaIcon;
     use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
     use winit::window::{
-        ImeCapabilities, ImeEnableRequest, ImeHint, ImePurpose, ImeRequest, ImeRequestData, Window,
-        WindowAttributes, WindowId, WindowType,
+        CursorGrabMode, ImeCapabilities, ImeEnableRequest, ImeHint, ImePurpose, ImeRequest,
+        ImeRequestData, Window, WindowAttributes, WindowId, WindowType,
     };
     use winit_ohos::ability::{ability, OpenHarmonyApp};
     use winit_ohos::{
-        ActiveEventLoopExtOpenHarmony, DataTransferType, EventLoop as OhosEventLoop,
-        EventLoopExtOpenHarmony, WindowAttributesExtOpenHarmony, WindowExtOpenHarmony,
+        api_capabilities, ActiveEventLoopExtOpenHarmony, ApiCapabilities, DataTransferType,
+        EventLoop as OhosEventLoop, EventLoopExtOpenHarmony, WindowAttributesExtOpenHarmony,
+        WindowExtOpenHarmony, MIN_API,
     };
 
     use super::egl::{EglRenderer, RenderSnapshot};
@@ -56,6 +57,9 @@ mod app {
 
     struct ProbeResults {
         provider_ok: bool,
+        api_caps: ApiCapabilities,
+        api_caps_ok: bool,
+        cursor_grab_gate_ok: bool,
         window_ok: bool,
         popup_rejected: bool,
         dialog_rejected: bool,
@@ -77,6 +81,8 @@ mod app {
     impl ProbeResults {
         fn all_mandatory_ok(&self) -> bool {
             self.provider_ok
+                && self.api_caps_ok
+                && self.cursor_grab_gate_ok
                 && self.window_ok
                 && self.popup_rejected
                 && self.dialog_rejected
@@ -119,7 +125,13 @@ mod app {
     }
 
     impl DemoApp {
-        fn new(proxy: EventLoopProxy, expected_module: Option<String>, provider_ok: bool) -> Self {
+        fn new(
+            proxy: EventLoopProxy,
+            expected_module: Option<String>,
+            provider_ok: bool,
+            api_caps: ApiCapabilities,
+            api_caps_ok: bool,
+        ) -> Self {
             Self {
                 proxy,
                 expected_module,
@@ -136,6 +148,9 @@ mod app {
                 },
                 results: ProbeResults {
                     provider_ok,
+                    api_caps,
+                    api_caps_ok,
+                    cursor_grab_gate_ok: false,
                     window_ok: false,
                     popup_rejected: false,
                     dialog_rejected: false,
@@ -185,9 +200,16 @@ mod app {
 
         fn log_summary(&self, pass: bool) {
             let summary = if pass { "PASS" } else { "FAIL" };
+            let caps = self.results.api_caps;
             log::info!(
-                "WINIT_OHOS_PROBE summary={summary} provider={} window={} popup_rejected={} dialog_rejected={} independent_popup_rejected={} transfer_type={} custom_cursor={} monitors={} video_modes={} vsync={} idle_proxy={} wait_until={} ime={} sub_window_ok={} sub_attributes_ok={} early_window_events={} real_window_id_resolved={}",
+                "WINIT_OHOS_PROBE summary={summary} provider={} api_caps={} min_api={} api_level={} api23={} api26={} cursor_grab_gate={} window={} popup_rejected={} dialog_rejected={} independent_popup_rejected={} transfer_type={} custom_cursor={} monitors={} video_modes={} vsync={} idle_proxy={} wait_until={} ime={} sub_window_ok={} sub_attributes_ok={} early_window_events={} real_window_id_resolved={}",
                 self.results.provider_ok,
+                self.results.api_caps_ok,
+                caps.minimum_api_level,
+                caps.api_level,
+                caps.api23,
+                caps.api26,
+                self.results.cursor_grab_gate_ok,
                 self.results.window_ok,
                 self.results.popup_rejected,
                 self.results.dialog_rejected,
@@ -348,7 +370,22 @@ mod app {
             if !is_sub && !self.results.real_window_id_logged {
                 if let Some(real_id) = window.real_window_id() {
                     self.results.real_window_id_logged = true;
-                    log::info!("WINIT_OHOS_PROBE stage=real_window_id id={real_id}");
+                    let cursor_grab_gate_ok = if !self.results.api_caps.api23 {
+                        matches!(
+                            window.set_cursor_grab(CursorGrabMode::Locked),
+                            Err(RequestError::NotSupported(ref err))
+                                if !err.to_string().contains("not ready")
+                        )
+                    } else {
+                        !matches!(
+                            window.set_cursor_grab(CursorGrabMode::None),
+                            Err(RequestError::NotSupported(_))
+                        )
+                    };
+                    self.results.cursor_grab_gate_ok = cursor_grab_gate_ok;
+                    log::info!(
+                        "WINIT_OHOS_PROBE stage=real_window_id id={real_id} cursor_grab_gate={cursor_grab_gate_ok}"
+                    );
                 }
             }
 
@@ -628,8 +665,13 @@ mod app {
                 self.results.video_modes_ok = video_modes_ok;
                 self.stage_progress = 2;
 
+                let caps = self.results.api_caps;
                 log::info!(
-                    "WINIT_OHOS_PROBE stage=window active_app_ok={active_app_ok} window_app_ok={window_app_ok} module={:?} size={:?} outer={:?} scale={} safe_area={:?} theme={:?} content_rect={:?} real_window_id={:?} monitors={} primary={} current_mon={} primary_mhz={:?} video_modes_count={video_modes_count} video_modes_ok={video_modes_ok} popup_rejected={popup_rejected} dialog_rejected={dialog_rejected} independent_popup_rejected={independent_popup_rejected} transfer_type={transfer_type_ok} custom_cursor={custom_cursor_ok}",
+                    "WINIT_OHOS_PROBE stage=window active_app_ok={active_app_ok} window_app_ok={window_app_ok} min_api={} api_level={} api23={} api26={} module={:?} size={:?} outer={:?} scale={} safe_area={:?} theme={:?} content_rect={:?} real_window_id={:?} monitors={} primary={} current_mon={} primary_mhz={:?} video_modes_count={video_modes_count} video_modes_ok={video_modes_ok} popup_rejected={popup_rejected} dialog_rejected={dialog_rejected} independent_popup_rejected={independent_popup_rejected} transfer_type={transfer_type_ok} custom_cursor={custom_cursor_ok}",
+                    caps.minimum_api_level,
+                    caps.api_level,
+                    caps.api23,
+                    caps.api26,
                     root.openharmony_app().module_name(),
                     root.surface_size(),
                     root.outer_size(),
@@ -920,13 +962,28 @@ mod app {
             Err(el) => el,
         };
         let provider_ok = app_ok && rwh_ok && run_on_demand_none && pump_events_none;
+        let caps = api_capabilities();
+        let api_caps_ok = caps.minimum_api_level == MIN_API
+            && caps.api_level >= caps.minimum_api_level
+            && caps.api23 == (caps.compiled_api23 && caps.api_level >= 23)
+            && caps.api26 == (caps.compiled_api26 && caps.api_level >= 26);
         log::info!(
-            "WINIT_OHOS_PROBE stage=provider app_ok={app_ok} module={backend_module:?} rwh_ok={rwh_ok} run_on_demand_none={run_on_demand_none} pump_events_none={pump_events_none} never_return_err=true"
+            "WINIT_OHOS_PROBE stage=provider app_ok={app_ok} module={backend_module:?} rwh_ok={rwh_ok} run_on_demand_none={run_on_demand_none} pump_events_none={pump_events_none} never_return_err=true api_caps_ok={api_caps_ok} min_api={} api_level={} api23={} api26={}",
+            caps.minimum_api_level,
+            caps.api_level,
+            caps.api23,
+            caps.api26,
         );
 
         let proxy = event_loop.create_proxy();
         event_loop
-            .run_app(Box::new(DemoApp::new(proxy, backend_module, provider_ok)))
+            .run_app(Box::new(DemoApp::new(
+                proxy,
+                backend_module,
+                provider_ok,
+                caps,
+                api_caps_ok,
+            )))
             .expect("register OHOS event loop");
     }
 }

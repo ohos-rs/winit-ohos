@@ -2,9 +2,37 @@
 set -euo pipefail
 
 example_dir="$(cd "$(dirname "$0")" && pwd)"
-default_sdk="/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony"
-if [[ -z "${OHOS_NDK_HOME:-}" && -d "$default_sdk" ]]; then
-  export OHOS_NDK_HOME="$default_sdk"
+detect_deveco_home() {
+  if [[ -n "${DEVECO_HOME:-}" ]]; then
+    printf '%s\n' "$DEVECO_HOME"
+    return 0
+  fi
+  if [[ -d "/Applications/DevEco-Studio.app/Contents" ]]; then
+    printf '%s\n' "/Applications/DevEco-Studio.app/Contents"
+    return 0
+  fi
+  python3 - "$HOME/.meat/ide" <<'PY'
+import glob, os, re, sys
+
+base = sys.argv[1]
+candidates = []
+for contents in glob.glob(os.path.join(base, "DevEco-Studio-*.app", "Contents")):
+    clang = os.path.join(contents, "sdk", "default", "openharmony", "native", "llvm", "bin", "clang")
+    if os.path.isfile(clang) and os.access(clang, os.X_OK):
+        app_name = os.path.basename(os.path.dirname(contents))
+        version = tuple(int(part) for part in re.findall(r"\d+", app_name))
+        candidates.append((version, app_name, contents))
+if candidates:
+    candidates.sort()
+    print(candidates[-1][2])
+PY
+}
+
+if [[ -z "${OHOS_NDK_HOME:-}" ]]; then
+  deveco_home="$(detect_deveco_home || true)"
+  if [[ -n "$deveco_home" && -d "$deveco_home/sdk/default/openharmony" ]]; then
+    export OHOS_NDK_HOME="$deveco_home/sdk/default/openharmony"
+  fi
 fi
 : "${OHOS_NDK_HOME:?Set OHOS_NDK_HOME to the OpenHarmony SDK directory containing native/}"
 
