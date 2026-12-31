@@ -2,6 +2,6 @@
   "modelVersion": "6.0.0",
   "dependencies": {},
   "overrides": {
-    "@ohos-rs/ability": "1.0.0-beta.11"
+    "@ohos-rs/ability": "1.0.0-beta.13"
   }
 }
