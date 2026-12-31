@@ -9,9 +9,14 @@ Winit facade (`default-features = false` on OpenHarmony so Winit does not pull
 desktop X11/Wayland dependencies) and plug `winit-ohos` in as an external
 `EventLoopProvider` via `EventLoop::from_backend` — no Winit fork or `[patch]`
 overrides are required. Native module crates also declare the Ability and N-API
-dependencies required by `#[ability]`. Keep `openharmony-ability` at `=1.0.0-beta.9`
+dependencies required by `#[ability]`. Keep `openharmony-ability` at `=1.0.0-beta.11`
 (with `openharmony-ability-derive = "=1.0.0-beta.7"`) and the ArkTS `@ohos-rs/ability`
-HAR at `1.0.0-beta.11` with matching `@ohos-rs/ability-plugin-*` HAR dependencies.
+HAR at `1.0.0-beta.13` with the matching base plugin HARs.
+
+The [HarmonyOS demo](examples/demo/ohos/entry/src/main/ets/entryability/EntryAbility.ets)
+uses `@ohos-rs/ability-plugin-files-hms` `1.0.0-beta.12` for trash and file icons.
+For OpenHarmony, omit that package and its import. Use `new FilesPlugin()` for
+the standard file operations or pass a custom `FilesPlatformProvider`.
 
 This release targets upstream Winit `0.31.0-beta.5` from crates.io, which includes
 `EventLoop::from_backend` and `dyn`-compatible `EventLoopProvider`.
@@ -21,7 +26,7 @@ This release targets upstream Winit `0.31.0-beta.5` from crates.io, which includ
 log = "0.4"
 napi-ohos = "1.2"
 napi-derive-ohos = "1.2"
-openharmony-ability = "=1.0.0-beta.9"
+openharmony-ability = "=1.0.0-beta.11"
 winit = { version = "=0.31.0-beta.5", default-features = false }
 
 [target.'cfg(target_env = "ohos")'.dependencies]
